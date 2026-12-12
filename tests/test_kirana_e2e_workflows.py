@@ -452,3 +452,121 @@ def test_profitability_classification_routing_heatmaps_and_procurement(tmp_path,
     proc = c_buyer.get(f"/shops/{b_id}/kirana/procurement").json()
     assert proc["status_counts"]["received"] >= 1
     assert any(p["purchase_id"] == po_id for p in proc["purchase_orders"])
+
+
+def test_phase_enhancements_bulk_partial_po_selective_routing_and_analytics(tmp_path, monkeypatch):
+    """Covers Phases 3-7: bulk inventory adjustments, partial PO receipt, order cancel/fail, selective VRP Route B, analytics."""
+    db, app = _setup_real_and_demo_network(tmp_path, monkeypatch)
+    c_buyer = TestClient(app)
+    c_donor = TestClient(app)
+
+    b_id, _ = _register_and_login(
+        c_buyer, name="Buyer Alpha", owner="Ravi", city="Pune", lat=18.5204, lon=73.8567,
+        products=[{"product_name": "Milk 500ml", "category": "dairy", "unit": "packet", "opening_stock": 10, "purchase_price": 24, "selling_price": 30, "reorder_point": 20, "lead_time_days": 1}],
+    )
+    d_id, _ = _register_and_login(
+        c_donor, name="Donor Beta", owner="Sita", city="Pune", lat=18.5320, lon=73.8720,
+        products=[{"product_name": "Milk 500ml", "category": "dairy", "unit": "packet", "opening_stock": 100, "purchase_price": 22, "selling_price": 29, "reorder_point": 15, "lead_time_days": 1}],
+    )
+
+    sp_b = c_buyer.get(f"/shops/{b_id}/kirana/inventory").json()["products"][0]["shop_product_id"]
+
+    # 1. Bulk inventory adjustments + negative stock guard + product detail margin/forecast
+    bulk_ok = c_buyer.post(
+        f"/shops/{b_id}/kirana/inventory/bulk",
+        json={"updates": [{"shop_product_id": sp_b, "mode": "add", "quantity": 10, "reason": "Morning shelf top-up"}]},
+    )
+    assert bulk_ok.status_code == 200 and bulk_ok.json()["updated_count"] == 1
+    bulk_bad = c_buyer.post(
+        f"/shops/{b_id}/kirana/inventory/bulk",
+        json={"updates": [{"shop_product_id": sp_b, "mode": "reduce", "quantity": 999, "reason": "Invalid deduction"}]},
+    )
+    assert bulk_bad.status_code == 200 and bulk_bad.json()["updated_count"] == 0 and len(bulk_bad.json()["errors"]) == 1
+
+    pd_res = c_buyer.get(f"/shops/{b_id}/kirana/products/{sp_b}").json()
+    assert pd_res["product"]["profit_margin_pct"] == 20.0
+    assert "forecast_summary" in pd_res
+
+    # 2. Partial PO receipt + damaged/shortage note + duplicate over-receive guard
+    po = c_buyer.post(
+        f"/shops/{b_id}/kirana/purchase-orders",
+        json={
+            "shop_product_id": sp_b,
+            "supplier_name": "Fresh Dairy",
+            "quantity": 20,
+            "unit_cost": 24,
+            "expected_at": (date.today() + timedelta(days=1)).isoformat(),
+            "initial_status": "confirmed",
+        },
+    ).json()
+    po_id = po["purchase_id"]
+    p1 = c_buyer.post(
+        f"/shops/{b_id}/kirana/purchase-orders/{po_id}/status",
+        json={"status": "partially_received", "received_quantity": 12, "damaged_quantity": 1, "delivery_notes": "Batch 1 arrived"},
+    )
+    assert p1.status_code == 200
+    assert p1.json()["status"] == "partially_received"
+    assert p1.json()["total_quantity_received"] == 12.0
+
+    inv_mid = c_buyer.get(f"/shops/{b_id}/kirana/inventory").json()["products"][0]
+    assert inv_mid["total_stock"] == 32.0  # 10 + 10 + 12
+
+    over_recv = c_buyer.post(
+        f"/shops/{b_id}/kirana/purchase-orders/{po_id}/status",
+        json={"status": "received", "received_quantity": 10},
+    )
+    assert over_recv.status_code == 422
+
+    p2 = c_buyer.post(
+        f"/shops/{b_id}/kirana/purchase-orders/{po_id}/status",
+        json={"status": "received", "received_quantity": 8},
+    )
+    assert p2.status_code == 200 and p2.json()["status"] == "received"
+
+    # 3. Nearby categories + Selective VRP Route A/B + Pre-Dispatch checklist + Cancel & Fail delivery
+    nb = c_buyer.get(f"/shops/{b_id}/kirana/nearby?radius_km=35").json()
+    assert len(nb["matches"]) >= 1
+    assert "category" in nb["matches"][0]
+    cid = nb["matches"][0]["canonical_product_id"]
+
+    req_a = c_buyer.post(
+        f"/shops/{b_id}/kirana/nearby/request",
+        json={"donor_shop_id": d_id, "canonical_product_id": cid, "quantity": 10, "notes": "Order A"},
+    ).json()
+    req_b = c_buyer.post(
+        f"/shops/{b_id}/kirana/nearby/request",
+        json={"donor_shop_id": d_id, "canonical_product_id": cid, "quantity": 8, "notes": "Order B"},
+    ).json()
+    c_donor.post(f"/shops/{d_id}/kirana/orders/{req_a['transaction_id']}/action", json={"action": "accept", "version": 1})
+    c_donor.post(f"/shops/{d_id}/kirana/orders/{req_b['transaction_id']}/action", json={"action": "accept", "version": 1})
+
+    c_donor.post(f"/shops/{d_id}/kirana/vehicles", json={"name": "Kirana Mini Van", "capacity_units": 50})
+    opt = c_donor.post(
+        f"/shops/{d_id}/kirana/transport/optimize",
+        json={"objective": "balanced", "transaction_ids": [req_a["transaction_id"]]},
+    ).json()
+    assert opt["plan"]["deliveries_count"] == 1
+    assert "route_b" in opt["plan"]["comparison"]
+    assert opt["plan"]["validation_checklist"]["stock_reserved"] is True
+
+    # Order Detail breakdown + cancel Order B (releases reservation) + dispatch then fail_delivery Order A
+    detail = c_donor.get(f"/shops/{d_id}/kirana/orders/{req_a['transaction_id']}").json()
+    assert "parties" in detail and "pricing_breakdown" in detail
+    can_b = c_donor.post(f"/shops/{d_id}/kirana/orders/{req_b['transaction_id']}/action", json={"action": "cancel", "note": "Customer changed mind"})
+    assert can_b.status_code == 200 and can_b.json()["state"] == "cancelled"
+
+    c_donor.post(f"/shops/{d_id}/kirana/orders/{req_a['transaction_id']}/action", json={"action": "dispatch", "version": 1})
+    fail_a = c_donor.post(f"/shops/{d_id}/kirana/orders/{req_a['transaction_id']}/action", json={"action": "fail_delivery", "note": "Buyer store closed"})
+    assert fail_a.status_code == 200 and fail_a.json()["state"] == "failed"
+
+    # 4. Overview days filter, Predictions forecast_quality/safety_stock, Finances transactions, Analytics 8 domains
+    ov = c_buyer.get(f"/shops/{b_id}/kirana/overview?days=14").json()
+    assert ov["trend_days"] == 14
+    pred = c_buyer.get(f"/shops/{b_id}/kirana/predictions?horizon_days=14&grain=day").json()
+    assert "forecast_quality" in pred
+    fin = c_buyer.get(f"/shops/{b_id}/kirana/finances?range=30d").json()
+    assert "transactions" in fin and "estimated_net_profit_paise" in fin["performance"]
+    an = c_buyer.get(f"/shops/{b_id}/kirana/analytics?days=30").json()
+    for sec in ("inventory", "products", "demand", "suppliers", "transfers", "logistics", "financial", "expiry_and_wastage"):
+        assert sec in an
+

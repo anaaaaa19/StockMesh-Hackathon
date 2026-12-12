@@ -535,14 +535,18 @@ def generate_kirana_route_plan(
     *,
     objective: str = "balanced",
     use_osrm: bool = False,
+    transaction_ids: list[str] | None = None,
 ) -> dict:
     deliveries, shops, prod_names = _fetch_eligible_deliveries(database, shop_id)
+    if transaction_ids is not None:
+        wanted = set(transaction_ids)
+        deliveries = [d for d in deliveries if d["transaction_id"] in wanted]
     if shop_id not in shops:
         raise InventoryNotFound(f"Unknown shop: {shop_id}")
     if not deliveries:
         return {
             "status": "EMPTY",
-            "reason": "No approved deliveries are available for route planning. Approve and reserve stock transfers first, or run Simulation Preview.",
+            "reason": "No approved deliveries match your selection. Approve and reserve stock transfers first, or run Simulation Preview.",
             "plan": None,
         }
 
@@ -554,7 +558,21 @@ def generate_kirana_route_plan(
             "plan": None,
         }
 
-    return _solve_routes_core(
+    # Compute alternative objective (Route B) cleanly in-memory for Route A vs Route B comparison
+    alt_objective = "distance" if objective != "distance" else "balanced"
+    alt_outcome = _solve_routes_core(
+        database,
+        shop_id,
+        deliveries,
+        shops,
+        prod_names,
+        vehicles_raw,
+        objective=alt_objective,
+        use_osrm=use_osrm,
+        persist=False,
+        is_simulation=True,
+    )
+    primary = _solve_routes_core(
         database,
         shop_id,
         deliveries,
@@ -566,6 +584,39 @@ def generate_kirana_route_plan(
         persist=True,
         is_simulation=False,
     )
+    plan = primary.get("plan")
+    alt_plan = alt_outcome.get("plan") if isinstance(alt_outcome, dict) else None
+    if plan and alt_plan:
+        alt_summary = {
+            "objective": alt_objective,
+            "objective_label": "Minimum Distance" if alt_objective == "distance" else "Balanced Cost & Distance",
+            "total_distance_km": alt_plan["total_distance_km"],
+            "total_duration_min": alt_plan["total_duration_min"],
+            "estimated_cost_inr": alt_plan["estimated_cost_inr"],
+            "planned_routes_count": alt_plan["planned_routes_count"],
+            "capacity_utilization_pct": alt_plan["capacity_utilization_pct"],
+            "stops_count": sum(r.get("stops_count", 0) for r in alt_plan.get("routes", [])),
+        }
+        diff_cost = round(float(alt_plan["estimated_cost_inr"]) - float(plan["estimated_cost_inr"]), 2)
+        diff_dist = round(float(alt_plan["total_distance_km"]) - float(plan["total_distance_km"]), 2)
+        if abs(diff_cost) < 1 and abs(diff_dist) < 0.1:
+            tradeoff = "Route A and Route B produce the same stop sequence for these deliveries."
+        else:
+            tradeoff = (
+                f"Selected Plan ({objective}) vs {alt_summary['objective_label']}: "
+                f"{'saves' if diff_cost > 0 else 'adds'} ₹{abs(diff_cost)} cost and "
+                f"{'reduces' if diff_dist > 0 else 'adds'} {abs(diff_dist)} km travel."
+            )
+        plan["comparison"]["route_b"] = alt_summary
+        plan["comparison"]["tradeoff_note"] = tradeoff
+    if plan:
+        plan["validation_checklist"] = {
+            "route_feasible": bool(plan.get("routes")),
+            "vehicles_available": len(vehicles_raw) > 0,
+            "stock_reserved": all(d.get("state") in ("reserved", "scheduled") for d in deliveries),
+            "coordinates_verified": len(plan.get("unscheduled") or []) == 0,
+        }
+    return primary
 
 
 def simulate_kirana_route_plan(
@@ -574,6 +625,7 @@ def simulate_kirana_route_plan(
     *,
     objective: str = "balanced",
     use_osrm: bool = False,
+    transaction_ids: list[str] | None = None,
 ) -> dict:
     """Hypothetical non-persistent VRP simulation over pending requests or profitable redistribution candidates."""
     _, shops, prod_names = _fetch_eligible_deliveries(database, shop_id)
@@ -734,6 +786,15 @@ def dispatch_kirana_route_plan(database: Database, shop_id: int, plan_id: str) -
     if row is None:
         raise InventoryNotFound("Route plan not found for this shop")
     routes = json.loads(row["routes_json"])
+    if not routes:
+        raise ExecutionConflict("Cannot dispatch an empty route plan")
+    active_vehicles = {int(v["vehicle_id"]) for v in list_kirana_vehicles(database, shop_id) if v["available"]}
+    missing_v = [r.get("vehicle_name") for r in routes if r.get("vehicle_id") is not None and int(r["vehicle_id"]) not in active_vehicles]
+    if missing_v:
+        raise ExecutionConflict(f"Assigned vehicle(s) unavailable for dispatch: {', '.join(missing_v)}")
+    tx_ids_all = [tx_id for r in routes for tx_id in r.get("transaction_ids", [])]
+    if not tx_ids_all:
+        raise ExecutionConflict("Route plan contains no assigned delivery transactions")
     dispatched_tx = []
     for r in routes:
         for tx_id in r.get("transaction_ids", []):
@@ -776,7 +837,7 @@ def get_kirana_transport_v2(
         start_date=start_date,
         end_date=end_date,
     )
-    eligible, _, _ = _fetch_eligible_deliveries(database, shop_id)
+    eligible, shops_map, prod_names = _fetch_eligible_deliveries(database, shop_id)
     plan = get_latest_route_plan(database, shop_id)
     vehicles = list_kirana_vehicles(database, shop_id)
 
@@ -803,7 +864,19 @@ def get_kirana_transport_v2(
         optimized_routes_geojson["features"] = feats
 
     base["eligible_for_routing_count"] = len(eligible)
+    base["eligible_deliveries"] = [
+        {
+            "transaction_id": d["transaction_id"],
+            "product_name": prod_names.get(int(d["canonical_product_id"]), "Stock Item"),
+            "destination_shop": shops_map.get(int(d["destination_shop_id"]), {}).get("name", f"Shop #{d['destination_shop_id']}").replace("[DEMO DATA] ", ""),
+            "quantity": round(int(d["quantity_ticks"]) / 1000.0, 2),
+            "unit": d["unit"],
+            "state": d["state"],
+        }
+        for d in eligible
+    ]
     base["vehicles"] = vehicles
+    base["vehicles_available_count"] = sum(1 for v in vehicles if v.get("available"))
     base["route_plan"] = plan
     base["optimized_routes_geojson"] = optimized_routes_geojson
     return base

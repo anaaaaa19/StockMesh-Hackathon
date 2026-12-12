@@ -62,6 +62,7 @@ def get_kirana_procurement_full(database: Database, shop_id: int) -> dict:
         "pending": 0,
         "confirmed": 0,
         "dispatched": 0,
+        "partially_received": 0,
         "received": 0,
         "cancelled": 0,
     }
@@ -77,7 +78,7 @@ def get_kirana_procurement_full(database: Database, shop_id: int) -> dict:
         sp_id = int(r["shop_product_id"])
         ordered = float(r["quantity_ordered"])
         received = float(r["quantity_received"])
-        if eff in ("pending", "confirmed", "dispatched") and ordered > received:
+        if eff in ("pending", "confirmed", "dispatched", "partially_received") and ordered > received:
             open_po_by_sp[sp_id] += max(0.0, ordered - received)
         if sp_id not in last_unit_cost and r["unit_cost"] is not None:
             last_unit_cost[sp_id] = float(r["unit_cost"])
@@ -315,16 +316,25 @@ def create_kirana_purchase_order(database: Database, shop_id: int, payload: dict
 
 
 def update_kirana_purchase_order_status(
-    database: Database, shop_id: int, purchase_id: int, next_status: str
+    database: Database,
+    shop_id: int,
+    purchase_id: int,
+    next_status: str,
+    *,
+    received_quantity: Decimal | None = None,
+    damaged_quantity: Decimal | None = None,
+    shortage_quantity: Decimal | None = None,
+    delivery_notes: str | None = None,
+    idempotency_key: str | None = None,
 ) -> dict:
     target = next_status.strip().lower()
-    if target not in {"pending", "confirmed", "dispatched", "received", "cancelled"}:
+    if target not in {"pending", "confirmed", "dispatched", "partially_received", "received", "cancelled"}:
         raise ValueError(f"Unsupported purchase order status: {next_status}")
 
     with database.connection() as connection:
         row = database.execute(
             connection,
-            "SELECT purchase_id, shop_id, quantity_ordered, quantity_received, status, lifecycle_status "
+            "SELECT purchase_id, shop_id, quantity_ordered, quantity_received, status, lifecycle_status, notes "
             "FROM incoming_purchases WHERE purchase_id = ?",
             (purchase_id,),
         ).fetchone()
@@ -335,25 +345,58 @@ def update_kirana_purchase_order_status(
     allowed = {
         "draft": {"pending", "confirmed", "cancelled"},
         "pending": {"confirmed", "cancelled"},
-        "confirmed": {"dispatched", "received", "cancelled"},
-        "dispatched": {"received", "cancelled"},
+        "confirmed": {"dispatched", "partially_received", "received", "cancelled"},
+        "dispatched": {"partially_received", "received", "cancelled"},
+        "partially_received": {"partially_received", "received", "cancelled"},
     }
     if target not in allowed.get(current, set()):
         raise ValueError(f"Cannot transition purchase order from '{current}' to '{target}'")
 
-    if target == "received":
-        rem = Decimal(str(row["quantity_ordered"])) - Decimal(str(row["quantity_received"]))
-        if rem > 0:
-            receive_purchase(database, purchase_id, rem, idempotency_key=f"kirana-po-recv-{purchase_id}-{int(time())}")
+    if target in ("received", "partially_received"):
+        ordered = Decimal(str(row["quantity_ordered"]))
+        already_recv = Decimal(str(row["quantity_received"]))
+        rem = max(Decimal("0"), ordered - already_recv)
+        if rem <= 0:
+            raise ValueError("All ordered units have already been received for this purchase order")
+        recv_now = Decimal(str(received_quantity)) if received_quantity is not None else rem
+        if recv_now <= 0:
+            raise ValueError("Received quantity must be positive")
+        if recv_now > rem:
+            raise ValueError(f"Cannot receive {recv_now}; only {rem} remaining on this purchase order")
+
+        idem = (idempotency_key or f"kirana-po-recv-{purchase_id}-{already_recv}-{recv_now}-{int(time())}").strip()
+        receive_purchase(database, purchase_id, recv_now, idempotency_key=idem)
+        new_recv = already_recv + recv_now
+        final_lifecycle = "received" if new_recv >= ordered or target == "received" and received_quantity is None else "partially_received"
+        core_st = "received" if new_recv >= ordered else "confirmed"
+
+        note_parts = [str(row["notes"] or "").strip()]
+        dmg = Decimal(str(damaged_quantity or 0))
+        shrt = Decimal(str(shortage_quantity or 0))
+        extra_note = (
+            f"Receipt +{recv_now}"
+            + (f", damaged {dmg}" if dmg > 0 else "")
+            + (f", shortage {shrt}" if shrt > 0 else "")
+            + (f" ({delivery_notes.strip()})" if delivery_notes and delivery_notes.strip() else "")
+        )
+        note_parts.append(extra_note)
+        combined_notes = " | ".join(p for p in note_parts if p)[:400]
+
         with database.transaction() as connection:
             database.execute(
                 connection,
-                "UPDATE incoming_purchases SET status = 'received', lifecycle_status = 'received', "
-                "received_at = COALESCE(received_at, CURRENT_TIMESTAMP) WHERE purchase_id = ?",
-                (purchase_id,),
+                "UPDATE incoming_purchases SET status = ?, lifecycle_status = ?, "
+                "notes = ?, received_at = COALESCE(received_at, CURRENT_TIMESTAMP) WHERE purchase_id = ?",
+                (core_st, final_lifecycle, combined_notes, purchase_id),
             )
         refresh_alerts(database, shop_id, horizons=(7, 14, 30))
-        return {"purchase_id": purchase_id, "status": "received", "inventory_updated": True}
+        return {
+            "purchase_id": purchase_id,
+            "status": final_lifecycle,
+            "quantity_received_now": float(recv_now),
+            "total_quantity_received": float(new_recv),
+            "inventory_updated": True,
+        }
 
     core = "cancelled" if target == "cancelled" else "confirmed"
     with database.transaction() as connection:

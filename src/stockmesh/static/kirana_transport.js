@@ -41,6 +41,8 @@ export async function renderTransportDashboard({
     showComparison: false,
     simulationPlan: null,
     selectedTxId: null,
+    selectedRouteId: null,
+    selectedEligible: null, // null -> default all checked
   };
   let mapCtx = null;
   let renderSeq = 0;
@@ -138,7 +140,12 @@ export async function renderTransportDashboard({
     const activePlan = localState.simulationPlan || data.route_plan;
     const plan = activePlan;
     const vehicles = data.vehicles || [];
-    const eligibleCount = data.eligible_for_routing_count || 0;
+    const availVehicles = data.vehicles_available_count ?? vehicles.filter((v) => v.available).length;
+    const eligibleList = data.eligible_deliveries || [];
+    const eligibleCount = data.eligible_for_routing_count || eligibleList.length || 0;
+    if (localState.selectedEligible === null && eligibleList.length) {
+      localState.selectedEligible = new Set(eligibleList.map((e) => e.transaction_id));
+    }
     const comp = plan?.comparison || null;
     const heatActive = localState.mapTab === "heatmap" || localState.showHeatmap;
     const heatFeatures = data.heatmap_geojson?.features || [];
@@ -183,10 +190,10 @@ export async function renderTransportDashboard({
       </div>
 
       <section class="kpi-grid">
-        <div class="kpi-card"><div class="kpi-icon">→</div><div><div class="kpi-value">${esc(s.active_deliveries ?? 0)}</div><div class="kpi-label">Active Deliveries</div></div></div>
-        <div class="kpi-card tone-purple"><div class="kpi-icon">⏱</div><div><div class="kpi-value">${esc(s.in_transit ?? 0)} (${esc(s.delayed ?? 0)} delayed)</div><div class="kpi-label">In Transit</div></div></div>
-        <div class="kpi-card"><div class="kpi-icon">✓</div><div><div class="kpi-value">${esc(s.delivered ?? 0)}</div><div class="kpi-label">Delivered</div></div></div>
-        <div class="kpi-card"><div class="kpi-icon">₹</div><div><div class="kpi-value">${esc(plan ? plan.total_distance_km : (s.total_route_distance_km ?? 0))} km</div><div class="kpi-label">${plan ? "Planned Distance" : "Route Distance"} · ${esc(formatINR(s.estimated_delivery_value_paise ?? 0))}</div></div></div>
+        <div class="kpi-card"><div class="kpi-icon">→</div><div><div class="kpi-value">${esc(s.active_deliveries ?? 0)}</div><div class="kpi-label">Active Deliveries · ${esc(s.in_transit ?? 0)} in transit (${esc(s.delayed ?? 0)} delayed)</div></div></div>
+        <div class="kpi-card tone-green"><div class="kpi-icon">🚚</div><div><div class="kpi-value">${esc(availVehicles)} / ${esc(vehicles.length)}</div><div class="kpi-label">Vehicles Ready · ${plan ? `${esc(plan.capacity_utilization_pct)}% utilized` : "Ready to assign"}</div></div></div>
+        <div class="kpi-card"><div class="kpi-icon">✓</div><div><div class="kpi-value">${esc(s.delivered ?? 0)}</div><div class="kpi-label">Deliveries Completed</div></div></div>
+        <div class="kpi-card"><div class="kpi-icon">₹</div><div><div class="kpi-value">${esc(plan ? plan.total_distance_km : (s.total_route_distance_km ?? 0))} km</div><div class="kpi-label">${plan ? "Planned Distance" : "Route Distance"} · Est. Cost ${plan ? `₹${esc(plan.estimated_cost_inr)}` : esc(formatINR(s.estimated_delivery_value_paise ?? 0))}</div></div></div>
       </section>
 
       <!-- Real OR-Tools Route Optimization Control & Comparison Card -->
@@ -194,7 +201,7 @@ export async function renderTransportDashboard({
         <div class="card-title">
           <div>
             <span>Route Optimization Engine ${plan?.is_simulation ? `<span class="pill purple">SIMULATION PREVIEW (Read-Only)</span>` : ""}</span>
-            <div style="font-size:12px;color:var(--muted);font-weight:400">${eligibleCount} approved/reserved deliveries available · ${vehicles.length} vehicles registered</div>
+            <div style="font-size:12px;color:var(--muted);font-weight:400">${eligibleCount} approved/reserved deliveries available · ${availVehicles} vehicles ready</div>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
             <select id="tr-objective" style="width:auto">
@@ -211,9 +218,25 @@ export async function renderTransportDashboard({
             ${localState.simulationPlan ? `<button type="button" class="btn secondary sm" id="tr-exit-sim">Exit Preview</button>` : ""}
             ${plan ? `<button type="button" class="btn secondary sm" id="tr-toggle-compare">${localState.showComparison ? "Hide Comparison" : "Compare Route Plans"}</button>` : ""}
             ${plan && !plan.is_simulation && plan.status === "draft" ? `<button type="button" class="btn soft-green sm" id="tr-confirm-plan">Confirm Route Plan</button>` : ""}
-            ${plan && !plan.is_simulation && plan.status !== "dispatched" ? `<button type="button" class="btn sm" id="tr-dispatch-plan" style="background:#7c3aed;border-color:#7c3aed">Dispatch Routes</button>` : ""}
+            ${plan && !plan.is_simulation && plan.status !== "dispatched" ? `<button type="button" class="btn sm" id="tr-dispatch-plan" style="background:#6B46C1;border-color:#6B46C1">Dispatch Routes</button>` : ""}
           </div>
         </div>
+
+        ${
+          eligibleList.length
+            ? `<div style="margin-bottom:10px;padding:8px 10px;background:var(--surface-soft);border-radius:8px;display:flex;gap:10px;flex-wrap:wrap;align-items:center;font-size:12.5px">
+                <strong>Eligible Transfers for Routing:</strong>
+                ${eligibleList
+                  .map(
+                    (el) => `<label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;background:#fff;padding:3px 8px;border:1px solid var(--border);border-radius:6px">
+                      <input type="checkbox" class="tr-elig-chk" data-tx="${esc(el.transaction_id)}" ${!localState.selectedEligible || localState.selectedEligible.has(el.transaction_id) ? "checked" : ""} style="width:auto" />
+                      <span>${esc(el.product_name)} (${esc(formatQty(el.quantity, el.unit))} → ${esc(el.destination_shop)})</span>
+                    </label>`
+                  )
+                  .join("")}
+              </div>`
+            : ""
+        }
 
         <div id="tr-opt-msg" class="notice" hidden></div>
         <div id="tr-tile-fallback" class="notice" hidden></div>
@@ -222,6 +245,14 @@ export async function renderTransportDashboard({
         ${
           plan
             ? `
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;font-size:12px">
+            ${plan.validation_checklist ? `
+              <span class="pill ${plan.validation_checklist.route_feasible ? "green" : "red"}">${plan.validation_checklist.route_feasible ? "✓ Route Validated" : "! Route Incomplete"}</span>
+              <span class="pill ${plan.validation_checklist.vehicles_available ? "green" : "red"}">${plan.validation_checklist.vehicles_available ? "✓ Vehicle Ready" : "! No Vehicle"}</span>
+              <span class="pill ${plan.validation_checklist.stock_reserved ? "green" : "orange"}">${plan.validation_checklist.stock_reserved ? "✓ Stock Reserved" : "Simulation Candidates"}</span>
+              <span class="pill ${plan.validation_checklist.coordinates_verified ? "green" : "orange"}">${plan.validation_checklist.coordinates_verified ? "✓ Coords Verified" : "Missing Some Coords"}</span>
+            ` : ""}
+          </div>
           <div class="grid-3" style="margin-bottom:10px">
             <div style="background:var(--surface-soft);padding:10px 12px;border-radius:10px">
               <div style="font-size:12px;color:var(--muted)">Planned Routes &amp; Utilization</div>
@@ -244,14 +275,15 @@ export async function renderTransportDashboard({
             localState.showComparison && comp
               ? `<div class="table-wrap" style="margin-top:8px">
                   <table>
-                    <thead><tr><th>Metric</th><th>Separate Deliveries</th><th>Consolidated Routes</th></tr></thead>
+                    <thead><tr><th>Metric</th><th>Separate Deliveries</th><th>Route A (${esc(plan.objective)})</th>${comp.route_b ? `<th>Route B (${esc(comp.route_b.objective_label)})</th>` : ""}</tr></thead>
                     <tbody>
-                      <tr><td>Total Distance</td><td>${esc(comp.separate.total_distance_km)} km</td><td><strong>${esc(comp.consolidated.total_distance_km)} km</strong></td></tr>
-                      <tr><td>Vehicles Required</td><td>${esc(comp.separate.vehicles_required)}</td><td><strong>${esc(comp.consolidated.vehicles_required)}</strong></td></tr>
-                      <tr><td>Estimated Cost</td><td>₹${esc(comp.separate.estimated_cost_inr)}</td><td><strong>₹${esc(comp.consolidated.estimated_cost_inr)}</strong></td></tr>
-                      <tr><td>Delivery Time</td><td>${esc(comp.separate.delivery_time_min)} min</td><td><strong>${esc(comp.consolidated.delivery_time_min)} min</strong></td></tr>
+                      <tr><td>Total Distance</td><td>${esc(comp.separate.total_distance_km)} km</td><td><strong>${esc(comp.consolidated.total_distance_km)} km</strong></td>${comp.route_b ? `<td>${esc(comp.route_b.total_distance_km)} km</td>` : ""}</tr>
+                      <tr><td>Vehicles / Routes</td><td>${esc(comp.separate.vehicles_required)}</td><td><strong>${esc(comp.consolidated.vehicles_required)}</strong></td>${comp.route_b ? `<td>${esc(comp.route_b.planned_routes_count)}</td>` : ""}</tr>
+                      <tr><td>Estimated Cost</td><td>₹${esc(comp.separate.estimated_cost_inr)}</td><td><strong>₹${esc(comp.consolidated.estimated_cost_inr)}</strong></td>${comp.route_b ? `<td>₹${esc(comp.route_b.estimated_cost_inr)}</td>` : ""}</tr>
+                      <tr><td>Delivery Time</td><td>${esc(comp.separate.delivery_time_min)} min</td><td><strong>${esc(comp.consolidated.delivery_time_min)} min</strong></td>${comp.route_b ? `<td>${esc(comp.route_b.total_duration_min)} min</td>` : ""}</tr>
                     </tbody>
                   </table>
+                  ${comp.tradeoff_note ? `<div style="font-size:12px;color:var(--muted);padding-top:6px"><strong>Trade-off:</strong> ${esc(comp.tradeoff_note)}</div>` : ""}
                 </div>`
               : ""
           }
@@ -260,14 +292,14 @@ export async function renderTransportDashboard({
             ${(plan.routes || [])
               .map(
                 (r) => `
-              <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;padding:8px 12px;border:1px solid var(--border);border-left:4px solid ${esc(r.color)};border-radius:8px;font-size:13px;flex-wrap:wrap">
+              <div class="route-plan-row" data-route-id="${esc(r.route_id)}" style="cursor:pointer;display:flex;justify-content:space-between;align-items:center;gap:10px;padding:8px 12px;border:1px solid ${localState.selectedRouteId === r.route_id ? "var(--green)" : "var(--border)"};border-left:4px solid ${esc(r.color)};background:${localState.selectedRouteId === r.route_id ? "var(--surface-soft)" : "var(--surface)"};border-radius:8px;font-size:13px;flex-wrap:wrap">
                 <div>
                   <strong>${esc(r.route_id)} · ${esc(r.vehicle_name)}</strong> (${esc(r.driver_label || "Fleet Operator")}) · ${r.capacity_utilization_pct}% of ${r.capacity_units}u cap · ${esc(r.deliveries_count ?? r.stops_count)} deliveries
                   <div style="font-size:12px;color:var(--muted)">${(r.stops || []).map((st) => `${st.sequence ? `#${st.sequence} ` : ""}${esc(st.label)}`).join(" → ")}</div>
                 </div>
                 <div style="text-align:right">
                   <strong>${r.distance_km} km · ${r.duration_min} min · ₹${r.estimated_cost_inr}</strong>
-                  <div style="font-size:11px;color:var(--muted)">Est. fuel: ₹${esc(r.estimated_fuel_inr ?? Math.round(r.distance_km * 4.5))} · ${esc(r.geometry_source === "osrm_road_geometry" ? "Verified Road Route (OSRM)" : "Estimated corridor")}</div>
+                  <div style="font-size:11px;color:var(--muted)">Est. fuel: ₹${esc(r.estimated_fuel_inr ?? Math.round(r.distance_km * 4.5))} · Click to zoom route</div>
                 </div>
               </div>`
               )
@@ -356,7 +388,7 @@ export async function renderTransportDashboard({
                       </div>
                       ${
                         d.can_confirm_delivery
-                          ? `<button type="button" class="btn soft-green sm tr-confirm-btn" data-tx="${esc(d.transaction_id)}" style="margin-top:4px">Confirm Delivery</button>`
+                          ? `<div style="display:flex;gap:6px;margin-top:4px;flex-wrap:wrap"><button type="button" class="btn soft-green sm tr-confirm-btn" data-tx="${esc(d.transaction_id)}">Confirm Delivery</button><button type="button" class="btn danger sm tr-fail-btn" data-tx="${esc(d.transaction_id)}">Mark Failed</button></div>`
                           : ""
                       }
                     </div>`
@@ -470,14 +502,23 @@ export async function renderTransportDashboard({
       })
     );
 
+    root.querySelectorAll(".tr-elig-chk").forEach((chk) =>
+      chk.addEventListener("change", () => {
+        if (!localState.selectedEligible) localState.selectedEligible = new Set(eligibleList.map((e) => e.transaction_id));
+        if (chk.checked) localState.selectedEligible.add(chk.dataset.tx);
+        else localState.selectedEligible.delete(chk.dataset.tx);
+      })
+    );
+
     root.querySelector("#tr-simulate-routes")?.addEventListener("click", async (e) => {
       const btn = e.currentTarget;
       btn.disabled = true;
       const msg = root.querySelector("#tr-opt-msg");
       try {
+        const selectedIds = localState.selectedEligible && localState.selectedEligible.size ? Array.from(localState.selectedEligible) : null;
         const res = await apiFetch(`/shops/${shopId}/kirana/transport/simulate`, {
           method: "POST",
-          body: JSON.stringify({ objective: localState.objective, use_osrm: localState.useOsrm }),
+          body: JSON.stringify({ objective: localState.objective, use_osrm: localState.useOsrm, transaction_ids: selectedIds }),
         });
         if (res.status === "EMPTY") {
           msg.className = "notice error";
@@ -503,9 +544,10 @@ export async function renderTransportDashboard({
       const msg = root.querySelector("#tr-opt-msg");
       try {
         localState.simulationPlan = null;
+        const selectedIds = localState.selectedEligible ? Array.from(localState.selectedEligible) : null;
         const res = await apiFetch(`/shops/${shopId}/kirana/transport/optimize`, {
           method: "POST",
-          body: JSON.stringify({ objective: localState.objective, use_osrm: localState.useOsrm }),
+          body: JSON.stringify({ objective: localState.objective, use_osrm: localState.useOsrm, transaction_ids: selectedIds }),
         });
         if (res.status === "EMPTY") {
           msg.className = "notice error";
@@ -526,17 +568,47 @@ export async function renderTransportDashboard({
 
     root.querySelector("#tr-confirm-plan")?.addEventListener("click", async (e) => {
       e.currentTarget.disabled = true;
-      await apiFetch(`/shops/${shopId}/kirana/transport/plans/${plan.plan_id}/confirm`, { method: "POST" });
-      if (onAfterAction) onAfterAction();
-      refresh();
+      try {
+        await apiFetch(`/shops/${shopId}/kirana/transport/plans/${plan.plan_id}/confirm`, { method: "POST" });
+        if (onAfterAction) onAfterAction();
+        refresh();
+      } catch (err) {
+        e.currentTarget.disabled = false;
+        alert(err.message);
+      }
     });
 
     root.querySelector("#tr-dispatch-plan")?.addEventListener("click", async (e) => {
       e.currentTarget.disabled = true;
-      await apiFetch(`/shops/${shopId}/kirana/transport/plans/${plan.plan_id}/dispatch`, { method: "POST" });
-      if (onAfterAction) onAfterAction();
-      refresh();
+      try {
+        await apiFetch(`/shops/${shopId}/kirana/transport/plans/${plan.plan_id}/dispatch`, { method: "POST" });
+        if (onAfterAction) onAfterAction();
+        refresh();
+      } catch (err) {
+        e.currentTarget.disabled = false;
+        alert(err.message);
+      }
     });
+
+    root.querySelectorAll(".tr-fail-btn").forEach((btn) =>
+      btn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        const reason = prompt("Reason delivery failed (e.g. customer closed / road blocked):")?.trim();
+        if (!reason) return;
+        btn.disabled = true;
+        try {
+          await apiFetch(`/shops/${shopId}/kirana/orders/${btn.dataset.tx}/action`, {
+            method: "POST",
+            body: JSON.stringify({ action: "fail_delivery", note: reason }),
+          });
+          if (onAfterAction) onAfterAction();
+          refresh();
+        } catch (err) {
+          btn.disabled = false;
+          alert(err.message);
+        }
+      })
+    );
 
     root.querySelectorAll(".layer-pill").forEach((btn) =>
       btn.addEventListener("click", () => {
@@ -774,6 +846,20 @@ export async function renderTransportDashboard({
         root.querySelectorAll(".delivery-row").forEach((r) => r.classList.toggle("active", r === row));
         const dlv = deliveries.find((d) => d.transaction_id === row.dataset.tx);
         if (dlv?.center) map.easeTo({ center: dlv.center, zoom: 13 });
+      })
+    );
+
+    root.querySelectorAll(".route-plan-row").forEach((row) =>
+      row.addEventListener("click", () => {
+        localState.selectedRouteId = row.dataset.routeId;
+        const routeObj = (plan?.routes || []).find((r) => r.route_id === row.dataset.routeId);
+        if (routeObj?.coordinates?.length) {
+          mapCtx?.fitCoordinates(routeObj.coordinates, { top: 64, bottom: 82, left: 324, right: 72 }, 13.5);
+        }
+        root.querySelectorAll(".route-plan-row").forEach((r) => {
+          r.style.borderColor = r === row ? "var(--green)" : "var(--border)";
+          r.style.background = r === row ? "var(--surface-soft)" : "var(--surface)";
+        });
       })
     );
 

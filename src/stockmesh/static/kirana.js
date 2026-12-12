@@ -1,6 +1,7 @@
 import { createStockMeshMap } from "/geo-assets/maplibre_shared.js";
 import { createRegistrationWizard } from "/geo-assets/kirana_wizard.js";
 import { renderTransportDashboard } from "/geo-assets/kirana_transport.js";
+import { renderSmartScanDashboard } from "/geo-assets/kirana_smartscan.js";
 
 const state = {
   authenticated: false,
@@ -41,6 +42,7 @@ const state = {
   charts: {},
   mapCtx: null,
   transportHandle: null,
+  smartscanCleanup: null,
   wizardHandle: null,
   overviewCache: null,
   inventoryCache: null,
@@ -304,9 +306,14 @@ function renderErrorCard(message, retryFn) {
 }
 
 async function navigate(view) {
+  if (typeof state.smartscanCleanup === "function" && view !== "smartscan") {
+    try { state.smartscanCleanup(); } catch {}
+    state.smartscanCleanup = null;
+  }
   setActiveNav(view);
   if (view === "home") return renderHome();
   if (view === "inventory") return renderInventory();
+  if (view === "smartscan") return renderSmartScan();
   if (view === "predictions") return renderPredictions();
   if (view === "buy") return renderBuyStock();
   if (view === "nearby") return renderNearby();
@@ -332,25 +339,38 @@ async function openStockOperationModal(defaultOp = "sale", preselectedSpId = nul
     openModal("No Products Yet", `<p style="color:var(--muted)">Add a product first using "+ Add Product".</p>`);
     return;
   }
-  const titleMap = { sale: "Record Sale", purchase: "Add Stock Received", waste: "Record Damaged / Wasted Stock" };
+  const titleMap = {
+    sale: "Record Sale",
+    add: "Add Stock Received",
+    purchase: "Add Stock Received",
+    reduce: "Reduce Stock",
+    set: "Correct Physical Stock Count",
+    damaged: "Record Damaged Stock",
+    expired: "Record Expired Stock",
+    waste: "Record Damaged Stock",
+  };
+  const normDefault = defaultOp === "purchase" ? "add" : defaultOp === "waste" ? "damaged" : defaultOp;
   const optionsHtml = products
     .map(
       (p) =>
-        `<option value="${p.shop_product_id}" data-price="${p.selling_price}" ${Number(preselectedSpId) === Number(p.shop_product_id) ? "selected" : ""}>${esc(p.product_name)} (${formatQty(p.stock_available, p.unit)} avail · ₹${p.selling_price})</option>`
+        `<option value="${p.shop_product_id}" data-price="${p.selling_price}" data-avail="${p.stock_available}" data-reserved="${p.stock_kept_for_orders}" data-unit="${esc(p.unit)}" ${Number(preselectedSpId) === Number(p.shop_product_id) ? "selected" : ""}>${esc(p.product_name)} (${formatQty(p.stock_available, p.unit)} avail · ₹${p.selling_price})</option>`
     )
     .join("");
 
   openModal(
-    titleMap[defaultOp] || "Update Stock",
+    titleMap[normDefault] || "Adjust Stock",
     `
     <form id="stock-op-form" class="form-stack">
       <div id="stock-op-msg" class="notice error" hidden></div>
       <label class="field">
         <span>Action</span>
         <select id="op-type">
-          <option value="sale" ${defaultOp === "sale" ? "selected" : ""}>Customer Sale (Stock Out)</option>
-          <option value="purchase" ${defaultOp === "purchase" ? "selected" : ""}>Stock Received / Added (Stock In)</option>
-          <option value="waste" ${defaultOp === "waste" ? "selected" : ""}>Wasted / Damaged Stock</option>
+          <option value="sale" ${normDefault === "sale" ? "selected" : ""}>Customer Sale (Stock Out)</option>
+          <option value="add" ${normDefault === "add" ? "selected" : ""}>Add Stock Received (Stock In)</option>
+          <option value="reduce" ${normDefault === "reduce" ? "selected" : ""}>Reduce Stock (Manual Deduction)</option>
+          <option value="set" ${normDefault === "set" ? "selected" : ""}>Correct Total Stock Count</option>
+          <option value="damaged" ${normDefault === "damaged" ? "selected" : ""}>Record Damaged Stock</option>
+          <option value="expired" ${normDefault === "expired" ? "selected" : ""}>Record Expired Stock</option>
         </select>
       </label>
       <label class="field">
@@ -359,28 +379,42 @@ async function openStockOperationModal(defaultOp = "sale", preselectedSpId = nul
       </label>
       <div class="form-row-2">
         <label class="field">
-          <span>Quantity</span>
-          <input id="op-qty" type="number" step="0.1" min="0.1" value="1" required />
+          <span id="op-qty-label">Quantity</span>
+          <input id="op-qty" type="number" step="0.1" min="0" value="1" required />
         </label>
         <div class="field">
-          <span>Calculated Total</span>
+          <span>Preview / Validation</span>
           <div id="op-total-preview" style="padding:9px 12px;border:1px solid var(--border);border-radius:10px;background:var(--surface-soft);color:var(--text);font-weight:700">₹0</div>
         </div>
       </div>
       <label class="field">
-        <span>Note (optional)</span>
-        <input id="op-note" type="text" placeholder="e.g. Counter sale" maxlength="200" />
+        <span id="op-note-label">Adjustment Reason / Note</span>
+        <input id="op-note" type="text" placeholder="e.g., Physical count audit, supplier delivery, breakage" maxlength="200" />
       </label>
-      <button type="submit" class="btn">Save Record</button>
+      <button type="submit" class="btn" id="op-submit-btn">Save Record</button>
     </form>
   `,
     (modal) => {
       const updateTotal = () => {
         const sel = $("#op-product", modal);
-        const price = Number(sel.options[sel.selectedIndex]?.dataset.price || 0);
+        const opt = sel.options[sel.selectedIndex];
+        const price = Number(opt?.dataset.price || 0);
+        const avail = Number(opt?.dataset.avail || 0);
+        const resv = Number(opt?.dataset.reserved || 0);
+        const unit = opt?.dataset.unit || "unit";
         const qty = Number($("#op-qty", modal).value || 0);
         const op = $("#op-type", modal).value;
-        $("#op-total-preview", modal).textContent = op === "sale" ? formatINR(price * qty, { isPaise: false }) : "Stock update";
+        $("#op-qty-label", modal).textContent = op === "set" ? `New Total Stock (${unit})` : `Quantity (${unit})`;
+        const isAdj = op !== "sale";
+        $("#op-note", modal).required = isAdj;
+        $("#op-note-label", modal).textContent = isAdj ? "Adjustment Reason (required for audit log)" : "Note (optional)";
+        if (op === "sale") {
+          $("#op-total-preview", modal).textContent = `${formatINR(price * qty, { isPaise: false })} · Avail: ${formatQty(avail, unit)}`;
+        } else if (op === "set") {
+          $("#op-total-preview", modal).textContent = `Target total: ${formatQty(qty, unit)} (Min reserved: ${formatQty(resv, unit)})`;
+        } else {
+          $("#op-total-preview", modal).textContent = `${op === "add" ? "+" : "-"}${formatQty(qty, unit)} · Avail now: ${formatQty(avail, unit)}`;
+        }
       };
       $("#op-product", modal).addEventListener("change", updateTotal);
       $("#op-qty", modal).addEventListener("input", updateTotal);
@@ -389,29 +423,69 @@ async function openStockOperationModal(defaultOp = "sale", preselectedSpId = nul
 
       $("#stock-op-form", modal).addEventListener("submit", async (event) => {
         event.preventDefault();
+        const msg = $("#stock-op-msg", modal);
+        msg.hidden = true;
+        const sel = $("#op-product", modal);
+        const opt = sel.options[sel.selectedIndex];
+        const avail = Number(opt?.dataset.avail || 0);
+        const resv = Number(opt?.dataset.reserved || 0);
         const op = $("#op-type", modal).value;
-        const spId = $("#op-product", modal).value;
+        const spId = Number(sel.value);
         const qty = Number($("#op-qty", modal).value);
-        const note = $("#op-note", modal).value.trim() || `${op} recorded in StockMesh`;
-        try {
-          await apiFetch(`/shops/${state.shop.shop_id}/inventory/${spId}/operations`, {
-            method: "POST",
-            body: JSON.stringify({
-              operation: op,
-              quantity: qty,
-              idempotency_key: `kirana-${op}-${spId}-${Date.now()}`,
-              note,
-            }),
-          });
-          state.inventoryCache = null;
-          state.overviewCache = null;
-          closeModal();
-          navigate(state.view);
-        } catch (err) {
-          const msg = $("#stock-op-msg", modal);
-          msg.textContent = err.message;
+        const note = $("#op-note", modal).value.trim();
+
+        if (op !== "set" && qty <= 0) {
+          msg.textContent = "Quantity must be greater than zero.";
           msg.hidden = false;
+          return;
         }
+        if ((op === "sale" || op === "reduce" || op === "damaged" || op === "expired") && qty > avail) {
+          msg.textContent = `Cannot deduct ${qty}; only ${avail} unreserved units are available.`;
+          msg.hidden = false;
+          return;
+        }
+        if (op === "set" && qty < resv) {
+          msg.textContent = `Stock count cannot be set below reserved stock (${resv}).`;
+          msg.hidden = false;
+          return;
+        }
+        if (op !== "sale" && note.length < 2) {
+          msg.textContent = "Please provide an adjustment reason for the inventory audit trail.";
+          msg.hidden = false;
+          return;
+        }
+
+        await withBusyButton($("#op-submit-btn", modal), async () => {
+          try {
+            if (op === "sale") {
+              await apiFetch(`/shops/${state.shop.shop_id}/inventory/${spId}/operations`, {
+                method: "POST",
+                body: JSON.stringify({
+                  operation: "sale",
+                  quantity: qty,
+                  idempotency_key: `kirana-sale-${spId}-${Date.now()}`,
+                  note: note || "Counter sale recorded in StockMesh",
+                }),
+              });
+            } else {
+              const res = await apiFetch(`/shops/${state.shop.shop_id}/kirana/inventory/bulk`, {
+                method: "POST",
+                body: JSON.stringify({ updates: [{ shop_product_id: spId, mode: op, quantity: qty, reason: note }] }),
+              });
+              if ((res.errors || []).length) {
+                throw new Error(res.errors[0].error);
+              }
+            }
+            state.inventoryCache = null;
+            state.overviewCache = null;
+            closeModal();
+            showToast("Inventory record saved.");
+            navigate(state.view);
+          } catch (err) {
+            msg.textContent = err.message;
+            msg.hidden = false;
+          }
+        });
       });
     }
   );
@@ -549,7 +623,7 @@ function openCsvUploadModal(kind = "sales") {
 async function renderHome() {
   setLoading("Loading Shop Overview...");
   try {
-    const data = await apiFetch(`/shops/${state.shop.shop_id}/kirana/overview`);
+    const data = await apiFetch(`/shops/${state.shop.shop_id}/kirana/overview?days=${state.overviewRange}`);
     state.overviewCache = data;
     state.shop = { ...state.shop, ...data.shop };
     showAppShell();
@@ -581,13 +655,14 @@ async function renderHome() {
     const suggestionsHtml = (data.suggestions || []).length
       ? data.suggestions
           .map(
-            (sg) => `
+            (sg, idx) => `
         <div class="suggestion-row ${esc(sg.tone || "")}">
           <div>
             <div style="font-weight:700">${esc(sg.title)}</div>
-            <div style="font-size:13px;color:var(--muted)">${esc(sg.detail)}</div>
+            <div style="font-size:12.5px;color:var(--muted)">${esc(sg.what_happened || sg.detail)}</div>
+            ${sg.why_it_matters ? `<div style="font-size:12px;color:var(--text);margin-top:2px">${esc(sg.why_it_matters)}${sg.expected_benefit_paise ? ` · Est. impact: <strong class="num">${esc(formatINR(sg.expected_benefit_paise))}</strong>` : ""}</div>` : ""}
           </div>
-          <button type="button" class="btn soft-green sm" data-nav-target="${esc(sg.target_view || "buy")}">${esc(sg.action_label || "Open")}</button>
+          <button type="button" class="btn soft-green sm home-sg-btn" data-sg-idx="${idx}">${esc(sg.action_label || "Open")}</button>
         </div>`
           )
           .join("")
@@ -597,60 +672,106 @@ async function renderHome() {
     const activityHtml = (data.recent_activity || []).length
       ? data.recent_activity
           .map(
-            (act) => `
-        <div style="display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid #edf2ef;gap:10px">
+            (act, idx) => `
+        <div class="home-act-row" data-act-idx="${idx}" style="cursor:pointer;display:flex;justify-content:space-between;align-items:center;padding:8px 4px;border-bottom:1px solid var(--border);gap:10px">
           <div>
-            <div style="font-weight:600;font-size:14px">${esc(act.product_name)}</div>
-            <div style="font-size:12px;color:var(--muted)">${esc(act.action)} · ${esc(String(act.occurred_at || "").slice(0, 10))}</div>
+            <div style="font-weight:600;font-size:13.5px">${esc(act.title || act.product_name)}</div>
+            <div style="font-size:12px;color:var(--muted)">${esc(act.action)} · <span class="num">${esc(String(act.occurred_at || "").slice(0, 10))}</span></div>
           </div>
-          <span class="pill ${Number(act.quantity_delta) >= 0 ? "green" : "grey"}">${Number(act.quantity_delta) >= 0 ? "+" : ""}${formatQty(act.quantity_delta, act.unit)}</span>
+          <span class="pill ${esc(act.tone || "grey")}">${esc(act.badge || `${Number(act.quantity_delta) >= 0 ? "+" : ""}${formatQty(act.quantity_delta, act.unit)}`)}</span>
         </div>`
           )
           .join("")
-      : `<div style="color:var(--muted);font-size:14px">No recent stock activity recorded.</div>`;
+      : `<div style="color:var(--muted);font-size:14px">No recent business events recorded.</div>`;
 
     $("#view-root").innerHTML = `
       <div class="page-header">
         <div>
-          <h1>${esc(greetingForNow(data.shop?.owner_name))}</h1>
-          <div class="page-sub">Here's how your shop is doing as of ${esc(data.as_of_date || todayLabel())}.</div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <h1>${esc(greetingForNow(data.shop?.owner_name))}</h1>
+            <span class="pill green">Open &amp; Operating</span>
+          </div>
+          <div class="page-sub">${esc((data.shop?.name || "Your Shop").replace("[DEMO DATA] ", ""))} · Overview as of ${esc(data.as_of_date || todayLabel())}.</div>
         </div>
         <div class="header-actions">
           <button type="button" class="btn" id="qa-add-sale">+ Add Sale</button>
           <button type="button" class="btn soft-green" id="qa-add-stock">+ Add Stock</button>
           <button type="button" class="btn secondary" id="qa-add-prod">+ Add Product</button>
+          <button type="button" class="btn soft-green" data-nav-target="smartscan">SmartScan Product</button>
           <button type="button" class="btn secondary" data-nav-target="nearby">Find Nearby Stock</button>
-          <button type="button" class="btn secondary" data-nav-target="buy">Place Purchase Order</button>
+          <button type="button" class="btn secondary" data-nav-target="buy">Create Purchase Order</button>
         </div>
       </div>
 
       <section class="kpi-grid">
-        <div class="kpi-card"><div class="kpi-icon">₹</div><div><div class="kpi-value">${esc(formatINR(s.todays_sales_paise))}</div><div class="kpi-label">Today's Sales</div>${changePct !== null && changePct !== undefined ? `<div class="kpi-meta">${changePct >= 0 ? "+" : ""}${changePct}% vs 7-day avg</div>` : ""}</div></div>
-        <div class="kpi-card"><div class="kpi-icon">□</div><div><div class="kpi-value">${esc(formatINR(s.total_stock_value_paise))}</div><div class="kpi-label">Total Stock Value (${esc(s.total_products || 0)} items)</div></div></div>
-        <div class="kpi-card tone-orange"><div class="kpi-icon">!</div><div><div class="kpi-value">${esc(s.products_running_low ?? 0)} / ${esc(s.expected_shortages ?? 0)}</div><div class="kpi-label">Running Low / Expected Shortages</div></div></div>
-        <div class="kpi-card tone-purple"><div class="kpi-icon">#</div><div><div class="kpi-value">${esc(s.pending_orders ?? 0)}</div><div class="kpi-label">Pending Orders · Dues ${esc(formatINR(s.money_pending_paise))}</div></div></div>
+        <div class="kpi-card clickable home-kpi" data-target="finances" title="View Sales &amp; Money"><div class="kpi-icon">₹</div><div><div class="kpi-value">${esc(formatINR(s.todays_sales_paise))}</div><div class="kpi-label">Today's Sales</div>${changePct !== null && changePct !== undefined ? `<div class="kpi-meta">${changePct >= 0 ? "+" : ""}${changePct}% vs 7-day avg</div>` : ""}</div></div>
+        <div class="kpi-card clickable home-kpi" data-target="inventory" data-inv-tab="all" title="View Full Inventory"><div class="kpi-icon">□</div><div><div class="kpi-value">${esc(formatINR(s.total_stock_value_paise))}</div><div class="kpi-label">Total Inventory Value (${esc(s.total_products || 0)} items)</div></div></div>
+        <div class="kpi-card clickable tone-orange home-kpi" data-target="inventory" data-inv-tab="low" title="Filter Running Low Inventory"><div class="kpi-icon">!</div><div><div class="kpi-value">${esc(s.products_running_low ?? 0)} / ${esc(s.expected_shortages ?? 0)}</div><div class="kpi-label">Low Stock / Shortages</div></div></div>
+        <div class="kpi-card clickable tone-purple home-kpi" data-target="orders" title="Open Orders &amp; Transfers"><div class="kpi-icon">#</div><div><div class="kpi-value">${esc(s.pending_orders ?? 0)}</div><div class="kpi-label">Pending Orders · Dues ${esc(formatINR(s.money_pending_paise))}</div></div></div>
       </section>
 
       <section class="grid-2">
-        <div class="card"><div class="card-title"><span>Sales Trend (Last 7 Days)</span>${trendBadge}</div><div class="chart-box"><canvas id="home-sales-chart"></canvas></div></div>
-        <div class="card"><div class="card-title"><span>Stock Overview</span></div><div class="chart-box"><canvas id="home-stock-donut"></canvas></div></div>
+        <div class="card">
+          <div class="card-title">
+            <span>Sales Trend (Last ${state.overviewRange} Days)</span>
+            <div style="display:flex;gap:8px;align-items:center">
+              ${trendBadge}
+              <div class="tabs" id="home-range-tabs">${[7, 14, 30].map((d) => `<button type="button" class="tab-btn ${state.overviewRange === d ? "active" : ""}" data-days="${d}">${d}d</button>`).join("")}</div>
+            </div>
+          </div>
+          <div class="chart-box"><canvas id="home-sales-chart"></canvas></div>
+        </div>
+        <div class="card"><div class="card-title"><span>Inventory Health</span></div><div class="chart-box"><canvas id="home-stock-donut"></canvas></div></div>
       </section>
 
       <section class="grid-even">
-        <div class="card"><div class="card-title"><span>Top-Selling Products</span></div><div class="chart-box"><canvas id="home-top-chart"></canvas></div></div>
-        <div class="card"><div class="card-title"><span>Your Shop Assistant</span><span class="pill green">${(data.suggestions || []).length} suggestions</span></div><div class="list-stack">${suggestionsHtml}</div></div>
+        <div class="card"><div class="card-title"><span>Top-Selling Products (${state.overviewRange}d)</span></div><div class="chart-box"><canvas id="home-top-chart"></canvas></div></div>
+        <div class="card"><div class="card-title"><span>Shop Assistant</span><span class="pill green">${(data.suggestions || []).length} actionable</span></div><div class="list-stack">${suggestionsHtml}</div></div>
       </section>
 
       <section class="grid-even">
         <div class="card"><div class="card-title"><span>Low-Stock Alerts</span></div><div class="list-stack">${alertsHtml}</div></div>
-        <div class="card"><div class="card-title"><span>Recent Shop Activity</span></div><div>${activityHtml}</div></div>
+        <div class="card"><div class="card-title"><span>Recent Business Activity</span></div><div>${activityHtml}</div></div>
       </section>
     `;
 
     $("#qa-add-sale").addEventListener("click", () => openStockOperationModal("sale"));
-    $("#qa-add-stock").addEventListener("click", () => openStockOperationModal("purchase"));
+    $("#qa-add-stock").addEventListener("click", () => openStockOperationModal("add"));
     $("#qa-add-prod").addEventListener("click", () => openAddProductModal(null));
     $$("[data-nav-target]").forEach((btn) => btn.addEventListener("click", () => navigate(btn.dataset.navTarget)));
+    $$(".home-kpi").forEach((card) =>
+      card.addEventListener("click", () => {
+        if (card.dataset.invTab) state.inventoryTab = card.dataset.invTab;
+        navigate(card.dataset.target);
+      })
+    );
+    $$("#home-range-tabs .tab-btn").forEach((b) =>
+      b.addEventListener("click", () => { state.overviewRange = Number(b.dataset.days); renderHome(); })
+    );
+    $$(".home-sg-btn").forEach((b) =>
+      b.addEventListener("click", () => {
+        const sg = (data.suggestions || [])[Number(b.dataset.sgIdx)];
+        if (!sg) return;
+        if (sg.target_view === "buy") {
+          navigateWithPrefill("buy", { target: "buy", shop_product_id: sg.shop_product_id, quantity: sg.recommended_qty });
+        } else if (sg.target_view === "nearby") {
+          navigateWithPrefill("nearby", { target: "nearby", canonical_product_id: sg.canonical_product_id, tab: "nearby" });
+        } else if (sg.target_view === "inventory" && sg.shop_product_id) {
+          openProductDetailModal(sg.shop_product_id);
+        } else {
+          navigate(sg.target_view || "inventory");
+        }
+      })
+    );
+    $$(".home-act-row").forEach((row) =>
+      row.addEventListener("click", () => {
+        const act = (data.recent_activity || [])[Number(row.dataset.actIdx)];
+        if (!act) return;
+        if (act.kind === "movement" && act.target_id) openProductDetailModal(act.target_id);
+        else if (act.kind === "transfer" && act.target_id) openOrderDetailModal(act.target_id);
+        else navigate(act.target_view || "buy");
+      })
+    );
 
     if (window.Chart) {
       const trend = data.sales_trend || [];
@@ -658,18 +779,18 @@ async function renderHome() {
         type: "line",
         data: {
           labels: trend.map((r) => r.date.slice(5)),
-          datasets: [{ label: "Daily Sales (₹)", data: trend.map((r) => Math.round((r.sales_paise || 0) / 100)), borderColor: "#1b5e3f", backgroundColor: "rgba(27, 94, 63, 0.08)", borderWidth: 2, fill: true, tension: 0.3 }],
+          datasets: [{ label: "Daily Sales (₹)", data: trend.map((r) => Math.round((r.sales_paise || 0) / 100)), borderColor: "#287A55", backgroundColor: "rgba(40, 122, 85, 0.10)", borderWidth: 2, fill: true, tension: 0.3 }],
         },
         options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { y: { beginAtZero: true } } },
       });
 
       const dist = data.stock_distribution || [];
-      const colorMap = { green: "#1b5e3f", orange: "#c27803", red: "#b42318", blue: "#52796f", grey: "#9ca3af" };
+      const colorMap = { green: "#287A55", orange: "#D99A36", red: "#C94C4C", blue: "#5684B8", grey: "#9CA3AF" };
       state.charts.donut = new Chart($("#home-stock-donut"), {
         type: "doughnut",
         data: {
           labels: dist.map((d) => `${d.status} (${d.count})`),
-          datasets: [{ data: dist.map((d) => d.count), backgroundColor: dist.map((d) => colorMap[d.tone] || "#1b5e3f"), borderWidth: 2, borderColor: "#fff" }],
+          datasets: [{ data: dist.map((d) => d.count), backgroundColor: dist.map((d) => colorMap[d.tone] || "#287A55"), borderWidth: 2, borderColor: "#fff" }],
         },
         options: { responsive: true, maintainAspectRatio: false, cutout: "66%", plugins: { legend: { position: "right" } } },
       });
@@ -678,7 +799,7 @@ async function renderHome() {
         type: "bar",
         data: {
           labels: topSelling.map((t) => t.product_name),
-          datasets: [{ label: "Sales Revenue (₹)", data: topSelling.map((t) => Math.round((t.sales_paise || 0) / 100)), backgroundColor: "#1b5e3f", borderRadius: 4 }],
+          datasets: [{ label: "Sales Revenue (₹)", data: topSelling.map((t) => Math.round((t.sales_paise || 0) / 100)), backgroundColor: "#287A55", borderRadius: 4 }],
         },
         options: { indexAxis: "y", responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { x: { beginAtZero: true } } },
       });
@@ -691,16 +812,23 @@ async function renderHome() {
 /* ==================== 2. MY INVENTORY ==================== */
 
 async function openProductDetailModal(shopProductId) {
-  openModal("Product Details", `<p style="color:var(--muted)">Loading product history...</p>`);
+  openModal("Product Details", `<p style="color:var(--muted)">Loading product history...</p>`, null, { wide: true });
   try {
     const data = await apiFetch(`/shops/${state.shop.shop_id}/kirana/products/${shopProductId}`);
     const p = data.product || {};
+    const fc = data.forecast_summary || {};
     const movements = (data.movements || [])
-      .slice(0, 6)
-      .map((m) => `<div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid #edf2ef;font-size:13px"><span>${esc(m.action)} (${esc(String(m.occurred_at || "").slice(0, 10))})</span><strong>${Number(m.quantity_delta) >= 0 ? "+" : ""}${formatQty(m.quantity_delta, p.unit)}</strong></div>`)
+      .slice(0, 8)
+      .map((m) => `<div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--border);font-size:13px"><span>${esc(m.action)} ${m.note ? `· <span style="color:var(--muted)">${esc(m.note)}</span>` : ""} (${esc(String(m.occurred_at || "").slice(0, 10))})</span><strong class="num">${Number(m.quantity_delta) >= 0 ? "+" : ""}${formatQty(m.quantity_delta, p.unit)}</strong></div>`)
       .join("");
+    const salesHtml = (data.recent_sales || []).length
+      ? data.recent_sales.slice(-6).reverse().map((s) => `<div style="display:flex;justify-content:space-between;padding:5px 0;border-bottom:1px solid var(--border);font-size:13px"><span>${esc(s.sale_date)}</span><span class="num"><strong>${formatQty(s.quantity_sold, p.unit)}</strong> · ${esc(formatINR(s.sales_amount, { isPaise: false, decimals: 0 }))}</span></div>`).join("")
+      : `<div style="font-size:13px;color:var(--muted)">No recent sales recorded.</div>`;
+    const purchasesHtml = (data.purchases || []).length
+      ? data.purchases.slice(0, 6).map((o) => `<div style="display:flex;justify-content:space-between;padding:5px 0;border-bottom:1px solid var(--border);font-size:13px"><span>${esc(o.order_number)} · ${esc(o.supplier_name || "Supplier")} (${esc(o.lifecycle_status || o.status)})</span><span class="num">${formatQty(o.quantity_received, p.unit)} / ${formatQty(o.quantity_ordered, p.unit)}</span></div>`).join("")
+      : `<div style="font-size:13px;color:var(--muted)">No purchase orders recorded.</div>`;
     const lotsHtml = (data.lots || []).length
-      ? data.lots.map((l) => `<div style="display:flex;justify-content:space-between;padding:6px 0;font-size:13px"><span>Batch ${esc(l.lot_code || l.lot_id)} · Expires ${esc(l.expiry_date || "N/A")}</span><strong>${formatQty(l.remaining_quantity, p.unit)}</strong></div>`).join("")
+      ? data.lots.map((l) => `<div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--border);font-size:13px"><span>Batch ${esc(l.lot_code || l.lot_id)} · Expires ${esc(l.expiry_date || "N/A")}</span><strong class="num">${formatQty(l.remaining_quantity, p.unit)}</strong></div>`).join("")
       : `<div style="font-size:13px;color:var(--muted)">No dated batches recorded for this item.</div>`;
 
     $("#modal-title").textContent = p.product_name || "Product Details";
@@ -708,39 +836,46 @@ async function openProductDetailModal(shopProductId) {
       <div style="display:grid;gap:14px">
         <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
           ${statusPill(p.status, p.status_tone)}
-          <span style="font-size:13px;color:var(--muted)">Category: ${esc(p.category || "General")}</span>
+          <span style="font-size:13px;color:var(--muted)">Category: <strong>${esc(p.category || "General")}</strong> · Unit: <strong>${esc(p.unit)}</strong></span>
         </div>
         <div class="notice" style="margin:0">${esc(data.advice)}</div>
-        <div class="grid-3">
-          <div class="card" style="padding:12px"><div style="font-size:12px;color:var(--muted)">Stock Available</div><div style="font-size:18px;font-weight:700">${esc(formatQty(p.stock_available, p.unit))}</div></div>
-          <div class="card" style="padding:12px"><div style="font-size:12px;color:var(--muted)">Min. Stock to Keep</div><div style="font-size:18px;font-weight:700">${esc(formatQty(p.min_stock_to_keep, p.unit))}</div></div>
-          <div class="card" style="padding:12px"><div style="font-size:12px;color:var(--muted)">Total Stock Value</div><div style="font-size:18px;font-weight:700">${esc(formatINR(p.stock_value_paise))}</div></div>
+        <div class="grid-even" style="grid-template-columns:repeat(4,minmax(0,1fr));gap:10px">
+          <div class="card" style="padding:12px"><div style="font-size:12px;color:var(--muted)">Stock Available</div><div class="kpi-value" style="font-size:18px">${esc(formatQty(p.stock_available, p.unit))}</div></div>
+          <div class="card" style="padding:12px"><div style="font-size:12px;color:var(--muted)">Min. Stock Threshold</div><div class="kpi-value" style="font-size:18px">${esc(formatQty(p.min_stock_to_keep, p.unit))}</div></div>
+          <div class="card" style="padding:12px"><div style="font-size:12px;color:var(--muted)">Total Stock Value</div><div class="kpi-value" style="font-size:18px">${esc(formatINR(p.stock_value_paise))}</div></div>
+          <div class="card" style="padding:12px"><div style="font-size:12px;color:var(--muted)">Profit Margin</div><div class="kpi-value" style="font-size:18px;color:var(--green-dark)">${p.profit_margin_pct != null ? `${p.profit_margin_pct}%` : "--"}</div></div>
         </div>
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;font-size:13px;background:var(--surface-soft);padding:12px;border-radius:10px">
-          <div>Total Stock: <strong>${esc(formatQty(p.total_stock, p.unit))}</strong></div>
-          <div>Kept for Orders: <strong>${esc(formatQty(p.stock_kept_for_orders, p.unit))}</strong></div>
-          <div>Extra Stock to Share: <strong>${esc(formatQty(p.extra_stock_to_share, p.unit))}</strong></div>
-          <div>Expected Shortage: <strong>${esc(formatQty(p.expected_shortage, p.unit))}</strong></div>
-          <div>Selling Price: <strong>${esc(formatINR(p.selling_price, { isPaise: false, decimals: 2 }))}</strong></div>
-          <div>Purchase Price: <strong>${esc(formatINR(p.purchase_price, { isPaise: false, decimals: 2 }))}</strong></div>
-          <div>Stored For: <strong>${p.days_stored !== null ? `${p.days_stored} days` : "N/A"}</strong></div>
-          <div>Wasted Stock: <strong>${esc(formatQty(p.wasted_stock, p.unit))}</strong></div>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:8px;font-size:13px;background:var(--surface-soft);padding:12px;border-radius:10px">
+          <div>Total Stock: <strong class="num">${esc(formatQty(p.total_stock, p.unit))}</strong></div>
+          <div>Kept for Orders: <strong class="num">${esc(formatQty(p.stock_kept_for_orders, p.unit))}</strong></div>
+          <div>Extra Stock to Share: <strong class="num">${esc(formatQty(p.extra_stock_to_share, p.unit))}</strong></div>
+          <div>Expected ${esc(fc.horizon_days || 7)}d Demand: <strong class="num">${esc(formatQty(fc.predicted_demand ?? 0, p.unit))}</strong></div>
+          <div>Selling Price: <strong class="num">${esc(formatINR(p.selling_price, { isPaise: false, decimals: 2 }))}</strong></div>
+          <div>Purchase Price: <strong class="num">${esc(formatINR(p.purchase_price, { isPaise: false, decimals: 2 }))}</strong></div>
+          <div>Stored For: <strong class="num">${p.days_stored !== null ? `${p.days_stored} days` : "N/A"}</strong></div>
+          <div>Wasted Stock: <strong class="num">${esc(formatQty(p.wasted_stock, p.unit))}</strong></div>
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
           <button type="button" class="btn sm" id="pd-add-sale">Record Sale</button>
-          <button type="button" class="btn soft-green sm" id="pd-add-stock">Update Stock</button>
+          <button type="button" class="btn soft-green sm" id="pd-add-stock">Adjust / Add Stock</button>
           <button type="button" class="btn secondary sm" id="pd-edit-prod">Edit Product</button>
-          <button type="button" class="btn danger sm" id="pd-waste">Record Damaged Stock</button>
+          <button type="button" class="btn danger sm" id="pd-waste">Record Damaged / Expired</button>
           <button type="button" class="btn danger sm" id="pd-del-prod">Delete Product</button>
         </div>
-        <div><h4 style="margin-bottom:6px">Batches &amp; Expiry</h4>${lotsHtml}</div>
-        <div><h4 style="margin-bottom:6px">Recent Stock Movements</h4>${movements || `<div style="font-size:13px;color:var(--muted)">No recent movements recorded.</div>`}</div>
+        <div class="grid-even">
+          <div><h4 style="margin-bottom:6px">Recent Sales (Latest Days)</h4>${salesHtml}</div>
+          <div><h4 style="margin-bottom:6px">Purchase History</h4>${purchasesHtml}</div>
+        </div>
+        <div class="grid-even">
+          <div><h4 style="margin-bottom:6px">Batches &amp; Expiry</h4>${lotsHtml}</div>
+          <div><h4 style="margin-bottom:6px">Stock Movement Audit</h4>${movements || `<div style="font-size:13px;color:var(--muted)">No recent movements recorded.</div>`}</div>
+        </div>
       </div>
     `;
     $("#pd-add-sale").addEventListener("click", () => openStockOperationModal("sale", shopProductId));
-    $("#pd-add-stock").addEventListener("click", () => openStockOperationModal("purchase", shopProductId));
+    $("#pd-add-stock").addEventListener("click", () => openStockOperationModal("add", shopProductId));
     $("#pd-edit-prod").addEventListener("click", () => openAddProductModal(p));
-    $("#pd-waste").addEventListener("click", () => openStockOperationModal("waste", shopProductId));
+    $("#pd-waste").addEventListener("click", () => openStockOperationModal("damaged", shopProductId));
     $("#pd-del-prod").addEventListener("click", async () => {
       if (!confirm(`Delete ${p.product_name} from your inventory?`)) return;
       try {
@@ -748,6 +883,7 @@ async function openProductDetailModal(shopProductId) {
         state.inventoryCache = null;
         state.overviewCache = null;
         closeModal();
+        showToast(`${p.product_name} removed from inventory.`);
         renderInventory();
       } catch (err) {
         alert(err.message);
@@ -758,23 +894,97 @@ async function openProductDetailModal(shopProductId) {
   }
 }
 
+function openBulkInventoryModal(selectedProducts) {
+  if (!selectedProducts.length) return;
+  openModal(
+    `Bulk Stock Update (${selectedProducts.length} products)`,
+    `
+    <form id="bulk-inv-form" class="form-stack">
+      <div id="bulk-inv-msg" class="notice error" hidden></div>
+      <div class="form-row">
+        <label class="field">
+          <span>Adjustment Type</span>
+          <select id="bulk-mode">
+            <option value="add">Add Stock (+)</option>
+            <option value="reduce">Reduce Stock (-)</option>
+            <option value="set">Correct Total Stock (=)</option>
+            <option value="damaged">Record Damaged Stock (-)</option>
+            <option value="expired">Record Expired Stock (-)</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>Quantity per Selected Item</span>
+          <input id="bulk-qty" type="number" min="0" step="0.5" value="5" required />
+        </label>
+      </div>
+      <label class="field">
+        <span>Audit Reason (required)</span>
+        <input id="bulk-reason" type="text" placeholder="e.g., Weekly physical shelf audit" minlength="2" required />
+      </label>
+      <div style="font-size:12.5px;color:var(--muted);background:var(--surface-soft);padding:10px 12px;border-radius:8px;max-height:130px;overflow-y:auto">
+        <strong>Selected:</strong> ${selectedProducts.map((p) => esc(p.product_name)).join(", ")}
+      </div>
+      <button type="submit" class="btn" id="bulk-submit-btn">Apply Bulk Update</button>
+    </form>
+  `,
+    (modal) => {
+      $("#bulk-inv-form", modal).addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const mode = $("#bulk-mode", modal).value;
+        const qty = Number($("#bulk-qty", modal).value);
+        const reason = $("#bulk-reason", modal).value.trim();
+        const msg = $("#bulk-inv-msg", modal);
+        msg.hidden = true;
+        if (mode !== "set" && qty <= 0) {
+          msg.textContent = "Quantity must be positive.";
+          msg.hidden = false;
+          return;
+        }
+        await withBusyButton($("#bulk-submit-btn", modal), async () => {
+          try {
+            const res = await apiFetch(`/shops/${state.shop.shop_id}/kirana/inventory/bulk`, {
+              method: "POST",
+              body: JSON.stringify({
+                updates: selectedProducts.map((p) => ({ shop_product_id: p.shop_product_id, mode, quantity: qty, reason })),
+              }),
+            });
+            state.inventoryCache = null;
+            state.overviewCache = null;
+            state.inventorySelected.clear();
+            closeModal();
+            showToast(`Updated ${res.updated_count} item(s).${(res.errors || []).length ? ` ${(res.errors || []).length} skipped.` : ""}`);
+            renderInventory();
+          } catch (err) {
+            msg.textContent = err.message;
+            msg.hidden = false;
+          }
+        });
+      });
+    }
+  );
+}
+
 async function renderInventory() {
   setLoading("Loading My Inventory...");
   try {
     const data = await apiFetch(`/shops/${state.shop.shop_id}/kirana/inventory`);
     state.inventoryCache = data;
     const allProducts = data.products || [];
+    const categories = Array.from(new Set(allProducts.map((p) => p.category || "Grocery"))).sort();
+    const pageSize = 10;
 
     $("#view-root").innerHTML = `
       <div class="page-header">
         <div>
           <h1>My Inventory</h1>
-          <div class="page-sub">Manage products, stock levels, prices, and CSV imports.</div>
+          <div class="page-sub">Manage products, stock counts, adjustments, prices, and CSV imports.</div>
         </div>
         <div class="header-actions">
           <button type="button" class="btn" id="inv-add-prod">+ Add Product</button>
-          <button type="button" class="btn soft-green" id="inv-add-stock">Update Stock</button>
+          <button type="button" class="btn soft-green" id="inv-smartscan">SmartScan Product</button>
+          <button type="button" class="btn soft-green" id="inv-add-stock">Adjust Stock</button>
           <button type="button" class="btn secondary" id="inv-add-sale">+ Record Sale</button>
+          <button type="button" class="btn secondary" id="inv-bulk-btn" disabled>Bulk Update (<span id="inv-sel-count">0</span>)</button>
           <button type="button" class="btn secondary" id="inv-import-csv">Import Inventory CSV</button>
           <button type="button" class="btn secondary" id="inv-upload-csv">Import Sales CSV</button>
           <button type="button" class="btn secondary" id="inv-export-csv">Download CSV</button>
@@ -794,68 +1004,180 @@ async function renderInventory() {
       </section>
 
       <section class="card">
-        <div class="card-title">
+        <div class="card-title" style="gap:12px">
           <div class="tabs" id="inv-tabs">
             <button type="button" class="tab-btn ${state.inventoryTab === "all" ? "active" : ""}" data-tab="all">All Products (${allProducts.length})</button>
             <button type="button" class="tab-btn ${state.inventoryTab === "low" ? "active" : ""}" data-tab="low">Running Low (${data.running_low_count})</button>
             <button type="button" class="tab-btn ${state.inventoryTab === "extra" ? "active" : ""}" data-tab="extra">Extra Stock (${data.extra_stock_count})</button>
             <button type="button" class="tab-btn ${state.inventoryTab === "expiry" ? "active" : ""}" data-tab="expiry">Near Expiry (${data.near_expiry_count})</button>
           </div>
-          <input id="inv-search" type="search" placeholder="Search product (e.g., Rice, Milk)" value="${esc(state.inventorySearch)}" style="max-width:260px" />
+          <div class="filter-bar">
+            <input id="inv-search" type="search" placeholder="Search product..." value="${esc(state.inventorySearch)}" style="width:180px" />
+            <select id="inv-cat-filter" style="width:auto"><option value="">All Categories</option>${categories.map((c) => `<option value="${esc(c)}" ${state.inventoryCategory === c ? "selected" : ""}>${esc(c)}</option>`).join("")}</select>
+            <select id="inv-exp-filter" style="width:auto">
+              <option value="all" ${state.inventoryExpiryFilter === "all" ? "selected" : ""}>All Expiry</option>
+              <option value="near" ${state.inventoryExpiryFilter === "near" ? "selected" : ""}>Near Expiry Only</option>
+              <option value="dated" ${state.inventoryExpiryFilter === "dated" ? "selected" : ""}>Has Expiry Date</option>
+            </select>
+            <input id="inv-price-filter" type="number" min="0" placeholder="Max Price ₹" value="${esc(state.inventoryMaxPrice)}" style="width:110px" />
+          </div>
         </div>
         <div class="table-wrap">
           <table>
-            <thead><tr><th>Product</th><th>Stock Available</th><th>Min. Stock to Keep</th><th>Extra Stock to Share</th><th>Status</th><th>Selling Price</th><th>Purchase Price</th></tr></thead>
+            <thead>
+              <tr>
+                <th style="width:30px"><input type="checkbox" id="inv-select-all" aria-label="Select all visible products" /></th>
+                <th class="sortable-th" data-sort="name">Product ↕</th>
+                <th>Category</th>
+                <th class="sortable-th num" data-sort="stock_available">Available ↕</th>
+                <th>Unit</th>
+                <th class="num">Min. Stock</th>
+                <th class="num">Extra Share</th>
+                <th>Expiry Date</th>
+                <th class="sortable-th num" data-sort="selling_price">Selling ↕</th>
+                <th class="num">Purchase</th>
+                <th>Status</th>
+                <th>Action</th>
+              </tr>
+            </thead>
             <tbody id="inv-table-body"></tbody>
           </table>
         </div>
+        <div class="pagination-bar" id="inv-pagination"></div>
       </section>
     `;
 
+    function updateBulkCounter() {
+      const n = state.inventorySelected.size;
+      const cntEl = $("#inv-sel-count");
+      const bulkBtn = $("#inv-bulk-btn");
+      if (cntEl) cntEl.textContent = String(n);
+      if (bulkBtn) bulkBtn.disabled = n === 0;
+    }
+
     function drawTable() {
       const q = state.inventorySearch.trim().toLowerCase();
+      const maxP = state.inventoryMaxPrice ? Number(state.inventoryMaxPrice) : null;
       const filtered = allProducts.filter((p) => {
         if (q && !`${p.product_name} ${p.category}`.toLowerCase().includes(q)) return false;
-        if (state.inventoryTab === "low") return p.status === "Running Low" || p.status === "Out of Stock";
-        if (state.inventoryTab === "extra") return p.status === "Extra Stock" || p.extra_stock_to_share > 0;
-        if (state.inventoryTab === "expiry") return p.status === "Near Expiry" || p.near_expiry_qty > 0;
+        if (state.inventoryCategory && (p.category || "Grocery") !== state.inventoryCategory) return false;
+        if (state.inventoryTab === "low" && !(p.status === "Running Low" || p.status === "Out of Stock")) return false;
+        if (state.inventoryTab === "extra" && !(p.status === "Extra Stock" || p.extra_stock_to_share > 0)) return false;
+        if (state.inventoryTab === "expiry" && !(p.status === "Near Expiry" || p.near_expiry_qty > 0)) return false;
+        if (state.inventoryExpiryFilter === "near" && !(p.status === "Near Expiry" || p.near_expiry_qty > 0)) return false;
+        if (state.inventoryExpiryFilter === "dated" && !p.earliest_expiry_date) return false;
+        if (maxP !== null && !Number.isNaN(maxP) && Number(p.selling_price || 0) > maxP) return false;
         return true;
       });
+
+      const key = state.inventorySortBy;
+      const mul = state.inventorySortDir === "desc" ? -1 : 1;
+      filtered.sort((a, b) => {
+        if (key === "stock_available" || key === "selling_price") return (Number(a[key] || 0) - Number(b[key] || 0)) * mul;
+        return String(a.product_name || "").localeCompare(String(b.product_name || "")) * mul;
+      });
+
+      const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+      if (state.inventoryPage > totalPages) state.inventoryPage = totalPages;
+      const startIdx = (state.inventoryPage - 1) * pageSize;
+      const pageItems = filtered.slice(startIdx, startIdx + pageSize);
+
       const tbody = $("#inv-table-body");
-      if (!filtered.length) {
-        tbody.innerHTML = `<tr><td colspan="7" style="color:var(--muted);text-align:center;padding:24px">No products match this filter.</td></tr>`;
-        return;
+      if (!pageItems.length) {
+        tbody.innerHTML = `<tr><td colspan="12" style="color:var(--muted);text-align:center;padding:24px">No products match this filter.</td></tr>`;
+      } else {
+        tbody.innerHTML = pageItems
+          .map(
+            (p) => `
+          <tr class="clickable" data-sp-id="${p.shop_product_id}">
+            <td><input type="checkbox" class="inv-row-chk" data-sp-id="${p.shop_product_id}" ${state.inventorySelected.has(p.shop_product_id) ? "checked" : ""} aria-label="Select ${esc(p.product_name)}" /></td>
+            <td><div style="font-weight:700">${esc(p.product_name)}</div></td>
+            <td style="font-size:12.5px;color:var(--muted)">${esc(p.category || "Grocery")}</td>
+            <td class="num"><strong>${esc(formatQty(p.stock_available))}</strong></td>
+            <td>${esc(p.unit)}</td>
+            <td class="num">${esc(formatQty(p.min_stock_to_keep))}</td>
+            <td class="num">${esc(formatQty(p.extra_stock_to_share))}</td>
+            <td class="num" style="font-size:12.5px">${esc(p.earliest_expiry_date || "--")}</td>
+            <td class="num">${esc(formatINR(p.selling_price, { isPaise: false, decimals: 0 }))}</td>
+            <td class="num">${esc(formatINR(p.purchase_price, { isPaise: false, decimals: 0 }))}</td>
+            <td>${statusPill(p.status, p.status_tone)}</td>
+            <td><button type="button" class="btn secondary sm inv-adjust-btn" data-sp-id="${p.shop_product_id}">Adjust</button></td>
+          </tr>`
+          )
+          .join("");
       }
-      tbody.innerHTML = filtered
-        .map(
-          (p) => `
-        <tr class="clickable" data-sp-id="${p.shop_product_id}">
-          <td><div style="font-weight:700">${esc(p.product_name)}</div><div style="font-size:12px;color:var(--muted)">${esc(p.category || "Grocery")}${p.earliest_expiry_date ? ` · Exp ${esc(p.earliest_expiry_date)}` : ""}</div></td>
-          <td><strong>${esc(formatQty(p.stock_available, p.unit))}</strong></td>
-          <td>${esc(formatQty(p.min_stock_to_keep, p.unit))}</td>
-          <td>${esc(formatQty(p.extra_stock_to_share, p.unit))}</td>
-          <td>${statusPill(p.status, p.status_tone)}</td>
-          <td>${esc(formatINR(p.selling_price, { isPaise: false, decimals: 0 }))}</td>
-          <td>${esc(formatINR(p.purchase_price, { isPaise: false, decimals: 0 }))}</td>
-        </tr>`
-        )
-        .join("");
+
+      $("#inv-pagination").innerHTML = `
+        <span>Showing ${filtered.length ? startIdx + 1 : 0}–${Math.min(startIdx + pageSize, filtered.length)} of ${filtered.length} products</span>
+        <div style="display:flex;gap:6px;align-items:center">
+          <button type="button" class="btn secondary sm" id="inv-prev-page" ${state.inventoryPage <= 1 ? "disabled" : ""}>Previous</button>
+          <span class="num">Page ${state.inventoryPage} / ${totalPages}</span>
+          <button type="button" class="btn secondary sm" id="inv-next-page" ${state.inventoryPage >= totalPages ? "disabled" : ""}>Next</button>
+        </div>
+      `;
+      $("#inv-prev-page")?.addEventListener("click", () => { state.inventoryPage = Math.max(1, state.inventoryPage - 1); drawTable(); });
+      $("#inv-next-page")?.addEventListener("click", () => { state.inventoryPage = Math.min(totalPages, state.inventoryPage + 1); drawTable(); });
+
+      $$("#inv-table-body .inv-row-chk").forEach((chk) =>
+        chk.addEventListener("click", (e) => {
+          e.stopPropagation();
+          const spId = Number(chk.dataset.spId);
+          if (chk.checked) state.inventorySelected.add(spId);
+          else state.inventorySelected.delete(spId);
+          updateBulkCounter();
+        })
+      );
+      $$("#inv-table-body .inv-adjust-btn").forEach((btn) =>
+        btn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          openStockOperationModal("add", Number(btn.dataset.spId));
+        })
+      );
       $$("#inv-table-body tr.clickable").forEach((tr) => tr.addEventListener("click", () => openProductDetailModal(tr.dataset.spId)));
+      updateBulkCounter();
     }
     drawTable();
 
+    $("#inv-select-all").addEventListener("change", (e) => {
+      const checked = e.target.checked;
+      $$("#inv-table-body .inv-row-chk").forEach((chk) => {
+        chk.checked = checked;
+        const spId = Number(chk.dataset.spId);
+        if (checked) state.inventorySelected.add(spId);
+        else state.inventorySelected.delete(spId);
+      });
+      updateBulkCounter();
+    });
+    $("#inv-bulk-btn").addEventListener("click", () => {
+      const selected = allProducts.filter((p) => state.inventorySelected.has(p.shop_product_id));
+      openBulkInventoryModal(selected);
+    });
+    $$(".sortable-th").forEach((th) =>
+      th.addEventListener("click", () => {
+        const k = th.dataset.sort;
+        if (state.inventorySortBy === k) state.inventorySortDir = state.inventorySortDir === "asc" ? "desc" : "asc";
+        else { state.inventorySortBy = k; state.inventorySortDir = "asc"; }
+        drawTable();
+      })
+    );
+
     $("#inv-add-prod").addEventListener("click", () => openAddProductModal(null));
-    $("#inv-add-stock").addEventListener("click", () => openStockOperationModal("purchase"));
+    $("#inv-smartscan")?.addEventListener("click", () => navigate("smartscan"));
+    $("#inv-add-stock").addEventListener("click", () => openStockOperationModal("add"));
     $("#inv-add-sale").addEventListener("click", () => openStockOperationModal("sale"));
     $("#inv-import-csv").addEventListener("click", () => openCsvUploadModal("inventory"));
     $("#inv-upload-csv").addEventListener("click", () => openCsvUploadModal("sales"));
     $("#inv-export-csv").addEventListener("click", () => {
       window.location.href = `/shops/${state.shop.shop_id}/kirana/inventory.csv`;
     });
-    $("#inv-search").addEventListener("input", (e) => { state.inventorySearch = e.target.value; drawTable(); });
+    $("#inv-search").addEventListener("input", (e) => { state.inventorySearch = e.target.value; state.inventoryPage = 1; drawTable(); });
+    $("#inv-cat-filter").addEventListener("change", (e) => { state.inventoryCategory = e.target.value; state.inventoryPage = 1; drawTable(); });
+    $("#inv-exp-filter").addEventListener("change", (e) => { state.inventoryExpiryFilter = e.target.value; state.inventoryPage = 1; drawTable(); });
+    $("#inv-price-filter").addEventListener("input", (e) => { state.inventoryMaxPrice = e.target.value; state.inventoryPage = 1; drawTable(); });
     $$("#inv-tabs .tab-btn").forEach((btn) =>
       btn.addEventListener("click", () => {
         state.inventoryTab = btn.dataset.tab;
+        state.inventoryPage = 1;
         $$("#inv-tabs .tab-btn").forEach((b) => b.classList.toggle("active", b === btn));
         drawTable();
       })
@@ -863,16 +1185,16 @@ async function renderInventory() {
 
     if (window.Chart) {
       const dist = data.distribution || [];
-      const colorMap = { green: "#1b5e3f", orange: "#c27803", red: "#b42318", blue: "#52796f", grey: "#9ca3af" };
+      const colorMap = { green: "#287A55", orange: "#D99A36", red: "#C94C4C", blue: "#5684B8", grey: "#9CA3AF" };
       state.charts.invDonut = new Chart($("#inv-dist-chart"), {
         type: "doughnut",
-        data: { labels: dist.map((d) => `${d.status} (${d.count})`), datasets: [{ data: dist.map((d) => d.count), backgroundColor: dist.map((d) => colorMap[d.tone] || "#1b5e3f"), borderWidth: 2, borderColor: "#fff" }] },
+        data: { labels: dist.map((d) => `${d.status} (${d.count})`), datasets: [{ data: dist.map((d) => d.count), backgroundColor: dist.map((d) => colorMap[d.tone] || "#287A55"), borderWidth: 2, borderColor: "#fff" }] },
         options: { responsive: true, maintainAspectRatio: false, cutout: "64%", plugins: { legend: { position: "right" } } },
       });
       const sample = allProducts.slice(0, 8);
       state.charts.invBar = new Chart($("#inv-bar-chart"), {
         type: "bar",
-        data: { labels: sample.map((p) => p.product_name), datasets: [{ label: "Stock Available", data: sample.map((p) => p.stock_available), backgroundColor: "#1b5e3f", borderRadius: 4 }, { label: "Min. Stock to Keep", data: sample.map((p) => p.min_stock_to_keep), backgroundColor: "#cbd5cf", borderRadius: 4 }] },
+        data: { labels: sample.map((p) => p.product_name), datasets: [{ label: "Stock Available", data: sample.map((p) => p.stock_available), backgroundColor: "#287A55", borderRadius: 4 }, { label: "Min. Stock to Keep", data: sample.map((p) => p.min_stock_to_keep), backgroundColor: "#DCE9DF", borderRadius: 4 }] },
         options: { responsive: true, maintainAspectRatio: false, scales: { y: { beginAtZero: true } } },
       });
     }
@@ -892,12 +1214,13 @@ async function renderPredictions() {
     const movers = data.top_movers || [];
     const restock = data.restock_recommendations || [];
     const lowDemand = data.low_demand_products || [];
+    const fq = data.forecast_quality || {};
 
     $("#view-root").innerHTML = `
       <div class="page-header">
         <div>
           <h1>Smart Demand Predictions</h1>
-          <div class="page-sub">Know what will sell more and when to restock using our Smart Prediction System.</div>
+          <div class="page-sub">Know what will sell more and when to restock using historical sales and inventory signals.</div>
         </div>
         <div class="header-actions">
           <div class="tabs" id="pred-horizon-tabs">
@@ -912,22 +1235,37 @@ async function renderPredictions() {
       <section class="grid-2">
         <div class="card"><div class="card-title"><span>Past Sales vs Expected Sales</span><span class="pill green">Next ${state.predictionHorizon} Days</span></div><div class="chart-box"><canvas id="pred-timeline-chart"></canvas></div></div>
         <div class="card"><div class="card-title"><span>Top Demand Changes</span></div><div class="list-stack">
-          ${movers.length ? movers.map((m) => `<div class="suggestion-row"><div><div style="font-weight:700">${esc(m.product_name)}</div><div style="font-size:12px;color:var(--muted)">Expected: ${formatQty(m.expected_demand, m.unit)}</div></div><span class="pill ${m.direction === "up" ? "green" : "red"}">${m.change_pct >= 0 ? "+" : ""}${m.change_pct}%</span></div>`).join("") : `<div style="color:var(--muted);font-size:14px">Add daily sales to unlock demand change comparisons.</div>`}
+          ${movers.length ? movers.map((m) => `<div class="suggestion-row"><div><div style="font-weight:700">${esc(m.product_name)}</div><div style="font-size:12px;color:var(--muted)">Expected: <span class="num">${formatQty(m.expected_demand, m.unit)}</span></div></div><span class="pill ${m.direction === "up" ? "green" : "red"}">${m.change_pct >= 0 ? "+" : ""}${m.change_pct}%</span></div>`).join("") : `<div style="color:var(--muted);font-size:14px">Add daily sales to unlock demand change comparisons.</div>`}
         </div></div>
       </section>
 
-      <section class="card"><div class="card-title"><span>Predicted Stock Shortages (${state.predictionHorizon} Days)</span></div><div class="chart-box"><canvas id="pred-shortage-chart"></canvas></div></section>
+      <section class="grid-even">
+        <div class="card"><div class="card-title"><span>Predicted Stock Shortages (${state.predictionHorizon} Days)</span></div><div class="chart-box"><canvas id="pred-shortage-chart"></canvas></div></div>
+        <div class="card">
+          <div class="card-title"><span>Forecast Accuracy &amp; Quality</span><span class="pill ${fq.available ? "green" : "grey"}">${fq.available ? `${fq.sample_count} verified windows` : "Collecting history"}</span></div>
+          ${
+            fq.available
+              ? `<div class="grid-3" style="margin-bottom:10px">
+                  <div style="background:var(--surface-soft);padding:10px;border-radius:8px"><div style="font-size:11.5px;color:var(--muted)">Avg Difference</div><div class="kpi-value" style="font-size:18px">${esc(fq.avg_unit_error)} u</div></div>
+                  <div style="background:var(--surface-soft);padding:10px;border-radius:8px"><div style="font-size:11.5px;color:var(--muted)">Typical Spread</div><div class="kpi-value" style="font-size:18px">${esc(fq.spread_unit_error)} u</div></div>
+                  <div style="background:var(--surface-soft);padding:10px;border-radius:8px"><div style="font-size:11.5px;color:var(--muted)">Overall Variance</div><div class="kpi-value" style="font-size:18px">${esc(fq.overall_error_pct)}%</div></div>
+                </div>
+                <p style="font-size:13px;color:var(--muted)">${esc(fq.summary_text)}</p>`
+              : `<p style="font-size:13.5px;color:var(--muted)">${esc(fq.summary_text || "Accuracy metrics appear once historical predictions overlap with completed sales.")}</p>`
+          }
+        </div>
+      </section>
 
       <section class="card">
         <div class="card-title"><span>Restock Recommendations</span><span class="pill orange">${restock.length} items need attention</span></div>
         <div class="table-wrap">
           <table>
-            <thead><tr><th>Product</th><th>Current Stock</th><th>Expected Demand</th><th>Recommended Quantity</th><th>Why We Suggest This</th><th>Action</th></tr></thead>
+            <thead><tr><th>Product</th><th class="num">Current Stock</th><th class="num">Safety Stock</th><th class="num">Expected Demand</th><th>Recommended Qty</th><th>Why We Suggest This</th><th>Actions</th></tr></thead>
             <tbody>
               ${
                 restock.length
-                  ? restock.map((r) => `<tr><td><strong>${esc(r.product_name)}</strong><div style="font-size:12px;color:var(--muted)">${esc(r.prediction_label)}</div></td><td>${esc(formatQty(r.current_stock, r.unit))}</td><td>${esc(formatQty(r.expected_demand, r.unit))}</td><td>${statusPill(`Buy ${formatQty(r.recommended_buy_quantity, r.unit)}`, "orange")}</td><td style="font-size:13px;color:var(--muted);max-width:280px">${esc(r.explanation)}</td><td><button type="button" class="btn sm go-buy-btn">Buy Stock</button></td></tr>`).join("")
-                  : `<tr><td colspan="6" style="color:var(--muted);text-align:center;padding:24px">No stock shortages expected over the next ${state.predictionHorizon} days.</td></tr>`
+                  ? restock.map((r, idx) => `<tr><td><strong>${esc(r.product_name)}</strong><div style="font-size:12px;color:var(--muted)">${esc(r.status_label)}</div></td><td class="num">${esc(formatQty(r.current_stock, r.unit))}</td><td class="num">${esc(formatQty(r.safety_stock, r.unit))}</td><td class="num">${esc(formatQty(r.expected_demand, r.unit))}</td><td>${statusPill(`Buy ${formatQty(r.recommended_buy, r.unit)}`, "orange")}</td><td style="font-size:13px;color:var(--muted);max-width:260px">${esc(r.explanation)}</td><td><div style="display:flex;gap:6px;flex-wrap:wrap"><button type="button" class="btn sm go-buy-btn" data-idx="${idx}">Buy Stock</button><button type="button" class="btn secondary sm go-nearby-btn" data-idx="${idx}">Find Nearby</button><button type="button" class="btn secondary sm go-prod-btn" data-sp-id="${r.shop_product_id}">Details</button></div></td></tr>`).join("")
+                  : `<tr><td colspan="7" style="color:var(--muted);text-align:center;padding:24px">No stock shortages expected over the next ${state.predictionHorizon} days.</td></tr>`
               }
             </tbody>
           </table>
@@ -936,25 +1274,45 @@ async function renderPredictions() {
 
       <section class="card">
         <div class="card-title"><span>Products Likely to Have Slow Demand</span></div>
-        <div class="list-stack">${lowDemand.length ? lowDemand.map((p) => `<div class="suggestion-row"><div><strong>${esc(p.product_name)}</strong><div style="font-size:13px;color:var(--muted)">${esc(p.explanation)}</div></div><span>Current: <strong>${esc(formatQty(p.current_stock, p.unit))}</strong></span></div>`).join("") : `<div style="color:var(--muted);font-size:14px">No slow-demand items identified.</div>`}</div>
+        <div class="list-stack">${lowDemand.length ? lowDemand.map((p) => `<div class="suggestion-row"><div><strong>${esc(p.product_name)}</strong><div style="font-size:13px;color:var(--muted)">${esc(p.explanation)}</div></div><span>Current: <strong class="num">${esc(formatQty(p.current_stock, p.unit))}</strong></span></div>`).join("") : `<div style="color:var(--muted);font-size:14px">No slow-demand items identified.</div>`}</div>
       </section>
     `;
 
     $$("#pred-horizon-tabs .tab-btn").forEach((b) => b.addEventListener("click", () => { state.predictionHorizon = Number(b.dataset.horizon); renderPredictions(); }));
     $$("#pred-grain-tabs .tab-btn").forEach((b) => b.addEventListener("click", () => { state.predictionGrain = b.dataset.grain; renderPredictions(); }));
-    $$(".go-buy-btn").forEach((b) => b.addEventListener("click", () => navigate("buy")));
+    $$(".go-buy-btn").forEach((b) =>
+      b.addEventListener("click", () => {
+        const item = restock[Number(b.dataset.idx)];
+        navigateWithPrefill("buy", { target: "buy", shop_product_id: item.shop_product_id, quantity: item.recommended_buy });
+      })
+    );
+    $$(".go-nearby-btn").forEach((b) =>
+      b.addEventListener("click", () => {
+        const item = restock[Number(b.dataset.idx)];
+        navigateWithPrefill("nearby", { target: "nearby", canonical_product_id: item.canonical_product_id || "", tab: "nearby" });
+      })
+    );
+    $$(".go-prod-btn").forEach((b) => b.addEventListener("click", () => openProductDetailModal(Number(b.dataset.spId))));
 
     if (window.Chart) {
       const tl = data.timeline || [];
+      const datasets = [
+        { label: "Past Sales (units)", data: tl.map((t) => t.past_sales), borderColor: "#737C75", borderWidth: 1.75, tension: 0.25 },
+        { label: "Expected Sales (units)", data: tl.map((t) => t.expected_sales), borderColor: "#287A55", borderWidth: 2, borderDash: [5, 5], backgroundColor: "rgba(40, 122, 85, 0.10)", fill: true, tension: 0.25 },
+      ];
+      if (tl.some((t) => t.expected_high != null)) {
+        datasets.push({ label: "Expected Upper Range", data: tl.map((t) => t.expected_high), borderColor: "rgba(40, 122, 85, 0.35)", borderWidth: 1, borderDash: [2, 3], pointRadius: 0, tension: 0.25 });
+        datasets.push({ label: "Expected Lower Range", data: tl.map((t) => t.expected_low), borderColor: "rgba(40, 122, 85, 0.35)", borderWidth: 1, borderDash: [2, 3], pointRadius: 0, tension: 0.25 });
+      }
       state.charts.predLine = new Chart($("#pred-timeline-chart"), {
         type: "line",
-        data: { labels: tl.map((t) => t.label), datasets: [{ label: "Past Sales (units)", data: tl.map((t) => t.past_sales), borderColor: "#64748b", borderWidth: 1.75, tension: 0.25 }, { label: "Expected Sales (units)", data: tl.map((t) => t.expected_sales), borderColor: "#1b5e3f", borderWidth: 2, borderDash: [5, 5], backgroundColor: "rgba(27, 94, 63, 0.08)", fill: true, tension: 0.25 }] },
+        data: { labels: tl.map((t) => t.label), datasets },
         options: { responsive: true, maintainAspectRatio: false, scales: { y: { beginAtZero: true } } },
       });
       const comp = (restock.length ? restock : data.all_products || []).slice(0, 8);
       state.charts.predBar = new Chart($("#pred-shortage-chart"), {
         type: "bar",
-        data: { labels: comp.map((c) => c.product_name), datasets: [{ label: "Current Stock", data: comp.map((c) => c.current_stock), backgroundColor: "#1b5e3f", borderRadius: 4 }, { label: `Expected Demand (${state.predictionHorizon}d)`, data: comp.map((c) => c.expected_demand), backgroundColor: "#c27803", borderRadius: 4 }] },
+        data: { labels: comp.map((c) => c.product_name), datasets: [{ label: "Current Stock", data: comp.map((c) => c.current_stock), backgroundColor: "#287A55", borderRadius: 4 }, { label: `Expected Demand (${state.predictionHorizon}d)`, data: comp.map((c) => c.expected_demand), backgroundColor: "#D99A36", borderRadius: 4 }] },
         options: { responsive: true, maintainAspectRatio: false, scales: { y: { beginAtZero: true } } },
       });
     }
@@ -1126,7 +1484,78 @@ function openCreatePurchaseOrderModal(preselectedItem = null, procurementData = 
   );
 }
 
+function openReceivePurchaseModal(po) {
+  const remaining = Math.max(0, Number(po.quantity_ordered) - Number(po.quantity_received));
+  openModal(
+    `Receive Stock — ${po.order_number}`,
+    `
+    <form id="po-recv-form" class="form-stack">
+      <div id="po-recv-msg" class="notice error" hidden></div>
+      <div style="background:var(--surface-soft);padding:10px 12px;border-radius:8px;font-size:13px">
+        <strong>${esc(po.product_name)}</strong> · Supplier: ${esc(po.supplier_name)}<br/>
+        Ordered: <strong class="num">${esc(formatQty(po.quantity_ordered, po.unit))}</strong> · Already Received: <strong class="num">${esc(formatQty(po.quantity_received, po.unit))}</strong> · Remaining: <strong class="num">${esc(formatQty(remaining, po.unit))}</strong>
+      </div>
+      <div class="form-row-2">
+        <label class="field"><span>Good Quantity Received (${esc(po.unit)}) *</span><input id="recv-qty" type="number" min="0.1" max="${esc(remaining)}" step="0.1" value="${esc(remaining)}" required /></label>
+        <label class="field"><span>Damaged Qty (optional)</span><input id="recv-damaged" type="number" min="0" step="0.1" value="0" /></label>
+      </div>
+      <div class="form-row-2">
+        <label class="field"><span>Shortage Qty (optional)</span><input id="recv-shortage" type="number" min="0" step="0.1" value="0" /></label>
+        <label class="field"><span>Receipt Status</span><select id="recv-mode"><option value="received">Complete / Finalize</option><option value="partially_received">Partial Receipt (keep PO open)</option></select></label>
+      </div>
+      <label class="field"><span>Delivery Notes (optional)</span><input id="recv-notes" type="text" placeholder="e.g., 2 packs torn on arrival, rest intact" maxlength="240" /></label>
+      <button type="submit" class="btn" id="recv-submit-btn">Record Receipt &amp; Update Inventory</button>
+    </form>
+  `,
+    (modal) => {
+      $("#recv-qty", modal).addEventListener("input", () => {
+        const val = Number($("#recv-qty", modal).value || 0);
+        if (val > 0 && val < remaining) $("#recv-mode", modal).value = "partially_received";
+      });
+      $("#po-recv-form", modal).addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const recvQty = Number($("#recv-qty", modal).value);
+        const dmg = Number($("#recv-damaged", modal).value || 0);
+        const shrt = Number($("#recv-shortage", modal).value || 0);
+        const mode = $("#recv-mode", modal).value;
+        const notes = $("#recv-notes", modal).value.trim() || null;
+        const msg = $("#po-recv-msg", modal);
+        msg.hidden = true;
+        if (recvQty <= 0 || recvQty > remaining) {
+          msg.textContent = `Enter a valid quantity between 0.1 and ${remaining}.`;
+          msg.hidden = false;
+          return;
+        }
+        await withBusyButton($("#recv-submit-btn", modal), async () => {
+          try {
+            await apiFetch(`/shops/${state.shop.shop_id}/kirana/purchase-orders/${po.purchase_id}/status`, {
+              method: "POST",
+              body: JSON.stringify({
+                status: recvQty < remaining ? "partially_received" : mode,
+                received_quantity: recvQty,
+                damaged_quantity: dmg,
+                shortage_quantity: shrt,
+                delivery_notes: notes,
+                idempotency_key: `kirana-recv-${po.purchase_id}-${po.quantity_received}-${recvQty}-${Date.now()}`,
+              }),
+            });
+            state.inventoryCache = null;
+            state.overviewCache = null;
+            closeModal();
+            showToast(`Received ${formatQty(recvQty, po.unit)} into inventory.`);
+            renderBuyStock();
+          } catch (err) {
+            msg.textContent = err.message;
+            msg.hidden = false;
+          }
+        });
+      });
+    }
+  );
+}
+
 async function renderBuyStock() {
+  const prefill = consumePrefill("buy");
   setLoading("Loading Purchase Recommendations...");
   try {
     await ensureInventoryList();
@@ -1135,6 +1564,8 @@ async function renderBuyStock() {
     const orders = data.purchase_orders || [];
     const counts = data.status_counts || {};
     const savedSuppliers = data.saved_suppliers || [];
+    const pendingCount = (counts.draft ?? 0) + (counts.pending ?? 0);
+    const awaitingDelivCount = (counts.confirmed ?? 0) + (counts.dispatched ?? 0) + (counts.partially_received ?? 0);
 
     const savingsHtml =
       data.total_estimated_savings_paise > 0
@@ -1144,9 +1575,9 @@ async function renderBuyStock() {
     let bodyHtml = "";
     if (state.buyTab === "suggested") {
       bodyHtml = suggested.length
-        ? `<div class="table-wrap"><table><thead><tr><th>Product</th><th>Current Stock</th><th>Lead Demand + Safety</th><th>Incoming Covered</th><th>Recommended Qty</th><th>Best Supplier &amp; Price</th><th>Delivery</th><th>Est. Cost</th><th>Action</th></tr></thead>
+        ? `<div class="table-wrap"><table><thead><tr><th>Product</th><th>Current Stock</th><th>Lead Demand + Safety</th><th>Incoming Covered</th><th>Recommended Qty</th><th>Reason</th><th>Best Supplier &amp; Price</th><th>Delivery</th><th>Est. Cost</th><th>Action</th></tr></thead>
             <tbody>
-              ${suggested.map((s, idx) => `<tr><td><strong>${esc(s.product_name)}</strong></td><td>${esc(formatQty(s.current_stock, s.unit))}</td><td>${esc(formatQty((s.expected_lead_demand || 0) + (s.safety_stock || 0), s.unit))}</td><td>${esc(formatQty(s.confirmed_incoming || 0, s.unit))}</td><td><strong>${esc(formatQty(s.required_quantity, s.unit))}</strong></td><td><div><strong>${esc(s.best_supplier || "Local Wholesale")}</strong></div><div style="font-size:12px;color:var(--green-dark)">${esc(formatINR(s.unit_price, { isPaise: false, decimals: 0 }))} / ${esc(s.unit)}</div></td><td>${s.lead_time_days <= 1 ? "Same / Next day" : `${s.lead_time_days} days`}</td><td><strong>${esc(formatINR(s.estimated_cost_paise))}</strong></td><td><button type="button" class="btn sm order-suggested-btn" data-idx="${idx}">Order</button></td></tr>`).join("")}
+              ${suggested.map((s, idx) => `<tr><td><strong>${esc(s.product_name)}</strong></td><td class="num">${esc(formatQty(s.current_stock, s.unit))}</td><td class="num">${esc(formatQty((s.expected_lead_demand || 0) + (s.safety_stock || 0), s.unit))}</td><td class="num">${esc(formatQty(s.confirmed_incoming || 0, s.unit))}</td><td><strong class="num">${esc(formatQty(s.required_quantity, s.unit))}</strong></td><td style="font-size:12px;color:var(--muted)">Lead demand + safety exceeds stock</td><td><div><strong>${esc(s.best_supplier || "Local Wholesale")}</strong></div><div style="font-size:12px;color:var(--green-dark)">${esc(formatINR(s.unit_price, { isPaise: false, decimals: 0 }))} / ${esc(s.unit)}</div></td><td>${s.lead_time_days <= 1 ? "Same / Next day" : `${s.lead_time_days} days`}</td><td><strong class="num">${esc(formatINR(s.estimated_cost_paise))}</strong></td><td><button type="button" class="btn sm order-suggested-btn" data-idx="${idx}">Order</button></td></tr>`).join("")}
             </tbody>
           </table></div>`
         : `<div style="padding:22px;text-align:center;color:var(--muted)">
@@ -1166,7 +1597,7 @@ async function renderBuyStock() {
         <div class="list-stack" style="margin-bottom:18px">
           ${savedSuppliers.length ? savedSuppliers.map((sup, i) => `<div class="suggestion-row"><div><strong>${esc(sup.name)}</strong><div style="font-size:12px;color:var(--muted)">${esc(sup.city || "")} ${sup.phone ? `· ${esc(sup.phone)}` : ""} · Lead ${sup.lead_time_days}d${sup.reliability_pct !== null ? ` · Reliability: ${sup.reliability_pct}% (${sup.orders_count} orders)` : ""}</div></div><button type="button" class="btn secondary sm edit-sup-btn" data-idx="${i}">Edit</button></div>`).join("") : `<div style="color:var(--muted);font-size:13px">No custom suppliers saved yet.</div>`}
         </div>
-        <div class="list-stack">${compItems.map((s) => `<div class="card" style="padding:14px"><div style="font-weight:700;margin-bottom:8px">${esc(s.product_name)}</div><div class="table-wrap"><table><thead><tr><th>Supplier</th><th>Availability</th><th>Unit Price</th><th>Min Qty</th><th>Delivery Charge</th><th>Lead Time</th><th>Previous Price</th><th>Reliability</th></tr></thead><tbody>${(s.suppliers || []).map((sup, i) => `<tr style="background:${i === 0 ? "var(--green-soft)" : "transparent"}"><td><strong>${esc(sup.supplier_name)}</strong> ${i === 0 ? `<span class="pill green">Best</span>` : ""}</td><td>${esc(sup.availability || "In Stock")}</td><td><strong>${esc(formatINR(sup.unit_price, { isPaise: false, decimals: 0 }))}</strong></td><td>${esc(sup.min_order_qty)}</td><td>${esc(formatINR(sup.delivery_charge || 0, { isPaise: false, decimals: 0 }))}</td><td>${sup.lead_time_days} day(s)</td><td>${sup.previous_purchase_price ? esc(formatINR(sup.previous_purchase_price, { isPaise: false, decimals: 0 })) : "--"}</td><td>${sup.reliability_pct !== null && sup.reliability_pct !== undefined ? `${sup.reliability_pct}%` : "--"}</td></tr>`).join("")}</tbody></table></div></div>`).join("")}</div>`;
+        <div class="list-stack">${compItems.map((s) => `<div class="card" style="padding:14px"><div style="font-weight:700;margin-bottom:8px">${esc(s.product_name)}</div><div class="table-wrap"><table><thead><tr><th>Supplier</th><th>Availability</th><th>Unit Price</th><th>Min Qty</th><th>Delivery Charge</th><th>Lead Time</th><th>Previous Price</th><th>Reliability</th></tr></thead><tbody>${(s.suppliers || []).map((sup, i) => `<tr style="background:${i === 0 ? "var(--green-soft)" : "transparent"}"><td><strong>${esc(sup.supplier_name)}</strong> ${i === 0 ? `<span class="pill green">Best</span>` : ""}</td><td>${esc(sup.availability || "In Stock")}</td><td class="num"><strong>${esc(formatINR(sup.unit_price, { isPaise: false, decimals: 0 }))}</strong></td><td class="num">${esc(sup.min_order_qty)}</td><td class="num">${esc(formatINR(sup.delivery_charge || 0, { isPaise: false, decimals: 0 }))}</td><td>${sup.lead_time_days} day(s)</td><td class="num">${sup.previous_purchase_price ? esc(formatINR(sup.previous_purchase_price, { isPaise: false, decimals: 0 })) : "--"}</td><td class="num">${sup.reliability_pct !== null && sup.reliability_pct !== undefined ? `${sup.reliability_pct}%` : "--"}</td></tr>`).join("")}</tbody></table></div></div>`).join("")}</div>`;
     } else {
       const poStatuses = [
         ["all", `All (${counts.total ?? orders.length})`],
@@ -1174,6 +1605,7 @@ async function renderBuyStock() {
         ["pending", `Pending (${counts.pending ?? 0})`],
         ["confirmed", `Confirmed (${counts.confirmed ?? 0})`],
         ["dispatched", `Dispatched (${counts.dispatched ?? 0})`],
+        ["partially_received", `Partially Received (${counts.partially_received ?? 0})`],
         ["received", `Received (${counts.received ?? 0})`],
         ["cancelled", `Cancelled (${counts.cancelled ?? 0})`],
       ];
@@ -1189,15 +1621,15 @@ async function renderBuyStock() {
               return `<tr>
                 <td><strong>${esc(o.order_number)}</strong></td>
                 <td><div><strong>${esc(o.product_name)}</strong></div><div style="font-size:12px;color:var(--muted)">${esc(o.supplier_name)}</div></td>
-                <td>${esc(formatQty(o.quantity_ordered, o.unit))} / ${esc(formatQty(o.quantity_received, o.unit))}</td>
-                <td>${o.total_cost_paise ? esc(formatINR(o.total_cost_paise)) : "--"}</td>
-                <td>${esc(o.expected_at)}</td>
+                <td class="num">${esc(formatQty(o.quantity_ordered, o.unit))} / ${esc(formatQty(o.quantity_received, o.unit))}</td>
+                <td class="num">${o.total_cost_paise ? esc(formatINR(o.total_cost_paise)) : "--"}</td>
+                <td class="num">${esc(o.expected_at)}</td>
                 <td>${statusPill(o.status.replace("_", " ").toUpperCase(), tone)}</td>
                 <td>
                   <div style="display:flex;gap:6px;flex-wrap:wrap">
                     ${o.status === "draft" || o.status === "pending" ? `<button type="button" class="btn secondary sm po-stage-btn" data-po-id="${o.purchase_id}" data-next="confirmed">Confirm</button>` : ""}
                     ${o.status === "confirmed" ? `<button type="button" class="btn secondary sm po-stage-btn" data-po-id="${o.purchase_id}" data-next="dispatched">Mark Dispatched</button>` : ""}
-                    ${(o.status === "confirmed" || o.status === "dispatched") ? `<button type="button" class="btn soft-green sm po-stage-btn" data-po-id="${o.purchase_id}" data-next="received">Receive Stock</button>` : ""}
+                    ${(o.status === "confirmed" || o.status === "dispatched" || o.status === "partially_received") ? `<button type="button" class="btn soft-green sm po-recv-modal-btn" data-po-id="${o.purchase_id}">Receive Stock</button>` : ""}
                   </div>
                 </td>
               </tr>`;
@@ -1211,6 +1643,14 @@ async function renderBuyStock() {
         <div><h1>Buy Stock</h1><div class="page-sub">Calculate lead-time restocks, compare suppliers, and track purchase orders.</div></div>
         <div class="header-actions"><button type="button" class="btn" id="new-po-btn">+ Create Purchase Order</button></div>
       </div>
+
+      <section class="kpi-grid">
+        <div class="kpi-card"><div class="kpi-icon">₹</div><div><div class="kpi-value">${esc(formatINR(data.total_estimated_cost_paise))}</div><div class="kpi-label">Estimated Purchase Cost</div></div></div>
+        <div class="kpi-card tone-green"><div class="kpi-icon">%</div><div><div class="kpi-value">${esc(formatINR(data.total_estimated_savings_paise))}</div><div class="kpi-label">Potential Supplier Savings</div></div></div>
+        <div class="kpi-card tone-orange"><div class="kpi-icon">#</div><div><div class="kpi-value">${esc(pendingCount)}</div><div class="kpi-label">Pending Purchase Orders</div></div></div>
+        <div class="kpi-card tone-purple"><div class="kpi-icon">⏱</div><div><div class="kpi-value">${esc(awaitingDelivCount)}</div><div class="kpi-label">Orders Awaiting Delivery</div></div></div>
+      </section>
+
       ${savingsHtml}
       <section class="card">
         <div class="card-title"><div class="tabs" id="buy-tabs">
@@ -1231,6 +1671,12 @@ async function renderBuyStock() {
     $$("#buy-tabs .tab-btn").forEach((b) => b.addEventListener("click", () => { state.buyTab = b.dataset.tab; renderBuyStock(); }));
     $$("#po-status-tabs .tab-btn").forEach((b) => b.addEventListener("click", () => { state.buyStatusFilter = b.dataset.status; renderBuyStock(); }));
     $$(".order-suggested-btn").forEach((b) => b.addEventListener("click", () => openCreatePurchaseOrderModal(suggested[Number(b.dataset.idx)], data)));
+    $$(".po-recv-modal-btn").forEach((b) =>
+      b.addEventListener("click", () => {
+        const po = orders.find((o) => Number(o.purchase_id) === Number(b.dataset.poId));
+        if (po) openReceivePurchaseModal(po);
+      })
+    );
     $$(".po-stage-btn").forEach((b) =>
       b.addEventListener("click", async () => {
         b.disabled = true;
@@ -1241,10 +1687,18 @@ async function renderBuyStock() {
           });
           state.inventoryCache = null;
           state.overviewCache = null;
+          showToast("Purchase order status updated.");
           renderBuyStock();
         } catch (err) { b.disabled = false; alert(err.message); }
       })
     );
+
+    if (prefill?.shop_product_id) {
+      const sugMatch = suggested.find((s) => Number(s.shop_product_id) === Number(prefill.shop_product_id));
+      const catMatch = (data.catalog_products || []).find((c) => Number(c.shop_product_id) === Number(prefill.shop_product_id));
+      const base = sugMatch || (catMatch ? { ...catMatch, required_quantity: prefill.quantity || 10, unit_price: catMatch.purchase_price } : null);
+      if (base) openCreatePurchaseOrderModal({ ...base, required_quantity: prefill.quantity || base.required_quantity }, data);
+    }
   } catch (err) {
     if (err.message !== "Session expired") renderErrorCard(err.message, renderBuyStock);
   }
@@ -1383,6 +1837,9 @@ function openCompareCostsModal(opp) {
 }
 
 async function renderNearby() {
+  const prefill = consumePrefill("nearby");
+  if (prefill?.canonical_product_id) state.nearbyProductId = String(prefill.canonical_product_id);
+  if (prefill?.tab) state.nearbyTab = prefill.tab;
   setLoading("Finding Nearby Shops With Extra Stock...");
   try {
     const [data, oppData, products] = await Promise.all([
@@ -1394,14 +1851,51 @@ async function renderNearby() {
     const allMatches = data.matches || [];
     const uniqueCanon = new Map();
     products.forEach((p) => uniqueCanon.set(p.canonical_product_id, p.product_name));
+    const categories = Array.from(new Set(allMatches.map((m) => m.category || "Grocery"))).sort();
     const q = state.nearbySearch.trim().toLowerCase();
-    const visibleMatches = q ? allMatches.filter((m) => `${m.product_name} ${m.donor_shop_name} ${m.city}`.toLowerCase().includes(q)) : allMatches;
+    const minQ = state.nearbyMinQty ? Number(state.nearbyMinQty) : null;
+    const maxP = state.nearbyMaxPrice ? Number(state.nearbyMaxPrice) : null;
+    const visibleMatches = allMatches.filter((m) => {
+      if (q && !`${m.product_name} ${m.donor_shop_name} ${m.city} ${m.category || ""}`.toLowerCase().includes(q)) return false;
+      if (state.nearbyCategory && (m.category || "Grocery") !== state.nearbyCategory) return false;
+      if (minQ !== null && !Number.isNaN(minQ) && Number(m.available_quantity || 0) < minQ) return false;
+      if (maxP !== null && !Number.isNaN(maxP) && Number(m.indicative_price || 0) > maxP) return false;
+      return true;
+    });
+    visibleMatches.sort((a, b) => {
+      if (state.nearbySort === "price") return Number(a.indicative_price || 0) - Number(b.indicative_price || 0);
+      if (state.nearbySort === "quantity") return Number(b.available_quantity || 0) - Number(a.available_quantity || 0);
+      return Number(a.distance_km || 0) - Number(b.distance_km || 0);
+    });
+
+    // Group nearby listings by shop so donor shop headers aren't duplicated across multiple SKUs
+    const groupedShops = [];
+    const byDonor = new Map();
+    visibleMatches.forEach((m, idx) => {
+      const mWithIdx = { ...m, _matchIdx: idx };
+      if (!byDonor.has(m.donor_shop_id)) {
+        const entry = {
+          donor_shop_id: m.donor_shop_id,
+          donor_shop_name: String(m.donor_shop_name || "").replace("[DEMO DATA] ", ""),
+          city: m.city,
+          distance_km: m.distance_km,
+          eta_minutes: m.eta_minutes,
+          latitude: m.latitude,
+          longitude: m.longitude,
+          items: [],
+        };
+        byDonor.set(m.donor_shop_id, entry);
+        groupedShops.push(entry);
+      }
+      byDonor.get(m.donor_shop_id).items.push(mWithIdx);
+    });
+
     const opps = oppData.profitable_opportunities || [];
     const rejectedOpps = oppData.rejected_or_unprofitable || [];
 
     $("#view-root").innerHTML = `
       <div class="page-header">
-        <div><h1>Find Stock Nearby</h1><div class="page-sub">Discover nearby shops with extra stock and compare profitable transfers against supplier prices.</div></div>
+        <div><h1>Find Stock Nearby</h1><div class="page-sub">Discover nearby shops with extra stock and compare landed costs vs supplier prices.</div></div>
         <div class="header-actions">
           <select id="nearby-product-filter" style="width:auto"><option value="">All Available Products</option>${Array.from(uniqueCanon.entries()).map(([cid, name]) => `<option value="${cid}" ${String(state.nearbyProductId) === String(cid) ? "selected" : ""}>${esc(name)}</option>`).join("")}</select>
           <select id="nearby-radius-filter" style="width:auto">${[15, 35, 60].map((r) => `<option value="${r}" ${state.nearbyRadius === r ? "selected" : ""}>Within ${r} km</option>`).join("")}</select>
@@ -1409,7 +1903,7 @@ async function renderNearby() {
       </div>
 
       <div class="tabs" id="nearby-tabs">
-        <button type="button" class="tab-btn ${state.nearbyTab === "nearby" ? "active" : ""}" data-tab="nearby">Nearby Extra Stock (${visibleMatches.length})</button>
+        <button type="button" class="tab-btn ${state.nearbyTab !== "opportunities" ? "active" : ""}" data-tab="nearby">Nearby Extra Stock (${visibleMatches.length} items · ${groupedShops.length} shops)</button>
         <button type="button" class="tab-btn ${state.nearbyTab === "opportunities" ? "active" : ""}" data-tab="opportunities">Profitable Stock Opportunities (${opps.length})</button>
       </div>
 
@@ -1475,18 +1969,60 @@ async function renderNearby() {
         }
       `
           : `
-        <section class="card" style="padding:14px"><input id="nearby-search" type="search" placeholder="Search product or nearby shop (e.g., Atta, Sugar, Pune)" value="${esc(state.nearbySearch)}" /></section>
+        <section class="card" style="padding:14px">
+          <div class="filter-bar">
+            <input id="nearby-search" type="search" placeholder="Search product or shop (e.g., Atta, Sugar, Pune)" value="${esc(state.nearbySearch)}" style="flex:1;min-width:190px" />
+            <select id="nearby-cat-filter" style="width:auto"><option value="">All Categories</option>${categories.map((c) => `<option value="${esc(c)}" ${state.nearbyCategory === c ? "selected" : ""}>${esc(c)}</option>`).join("")}</select>
+            <input id="nearby-min-qty" type="number" min="0" placeholder="Min Qty" value="${esc(state.nearbyMinQty)}" style="width:95px" />
+            <input id="nearby-max-price" type="number" min="0" placeholder="Max Price ₹" value="${esc(state.nearbyMaxPrice)}" style="width:110px" />
+            <select id="nearby-sort" style="width:auto">
+              <option value="distance" ${state.nearbySort === "distance" ? "selected" : ""}>Sort: Nearest First</option>
+              <option value="price" ${state.nearbySort === "price" ? "selected" : ""}>Sort: Lowest Price</option>
+              <option value="quantity" ${state.nearbySort === "quantity" ? "selected" : ""}>Sort: Highest Qty</option>
+            </select>
+          </div>
+        </section>
 
         <section class="nearby-split">
           <div class="nearby-list" id="nearby-list">
             ${
-              visibleMatches.length
-                ? visibleMatches
+              groupedShops.length
+                ? groupedShops
                     .map(
-                      (m, idx) => `<div class="nearby-card"><div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px"><div><div style="font-weight:700;font-size:15px">${esc(m.donor_shop_name.replace("[DEMO DATA] ", ""))}</div><div style="font-size:12px;color:var(--muted)">${esc(m.distance_km)} km away · ${esc(m.city)}${m.eta_minutes ? ` · ETA ~${esc(m.eta_minutes)} min` : ""}</div></div><span class="pill green">${esc(formatQty(m.available_quantity, m.unit))}</span></div><div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap"><div><div style="font-weight:600;font-size:14px">${esc(m.product_name)}</div><div style="font-size:12px;color:var(--muted)">Asking: ${esc(formatINR(m.indicative_price, { isPaise: false, decimals: 0 }))}/${esc(m.unit)}${m.estimated_delivery_charge ? ` · Delivery ~${esc(formatINR(m.estimated_delivery_charge, { isPaise: false, decimals: 0 }))}` : ""}</div></div><button type="button" class="btn sm req-stock-btn" data-idx="${idx}">Request Stock</button></div></div>`
+                      (shopGroup) => `<div class="nearby-card">
+                        <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;border-bottom:1px solid var(--border);padding-bottom:8px">
+                          <div>
+                            <div style="font-weight:700;font-size:15px">${esc(shopGroup.donor_shop_name)}</div>
+                            <div style="font-size:12px;color:var(--muted)">${esc(shopGroup.distance_km)} km away · ${esc(shopGroup.city)}${shopGroup.eta_minutes ? ` · ETA ~${esc(shopGroup.eta_minutes)} min` : ""}</div>
+                          </div>
+                          <span class="pill green">${shopGroup.items.length} item(s)</span>
+                        </div>
+                        <div style="display:grid;gap:8px;margin-top:8px">
+                          ${shopGroup.items
+                            .map((m) => {
+                              const sampleQty = Math.min(10, Math.max(1, Math.floor(m.available_quantity || 1)));
+                              const landed = sampleQty * Number(m.indicative_price || 0) + Number(m.estimated_delivery_charge || 0);
+                              const supCost = m.supplier_unit_cost ? sampleQty * Number(m.supplier_unit_cost) : null;
+                              const sav = supCost !== null ? Math.round(supCost - landed) : null;
+                              return `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;padding:6px 8px;border-radius:8px;background:var(--surface-soft)">
+                                <div>
+                                  <div style="font-weight:600;font-size:13.5px">${esc(m.product_name)} · <span class="num">${esc(formatQty(m.available_quantity, m.unit))}</span></div>
+                                  <div style="font-size:12px;color:var(--muted)">
+                                    Asking: <strong class="num">${esc(formatINR(m.indicative_price, { isPaise: false, decimals: 0 }))}/${esc(m.unit)}</strong>
+                                    ${m.estimated_delivery_charge ? ` · Delivery ~${esc(formatINR(m.estimated_delivery_charge, { isPaise: false, decimals: 0 }))}` : ""}
+                                    ${sav !== null && sav > 0 ? ` · <span style="color:var(--green-dark);font-weight:600">Save ~₹${sav} on ${sampleQty}${esc(m.unit)}</span>` : ""}
+                                    ${m.stock_updated_at ? ` · Updated ${esc(m.stock_updated_at.slice(0, 10))}` : ""}
+                                  </div>
+                                </div>
+                                <button type="button" class="btn sm req-stock-btn" data-idx="${m._matchIdx}">Request Stock</button>
+                              </div>`;
+                            })
+                            .join("")}
+                        </div>
+                      </div>`
                     )
                     .join("")
-                : `<div class="card" style="color:var(--muted)">No nearby shops currently have extra stock matching this filter within ${state.nearbyRadius} km.</div>`
+                : `<div class="card" style="color:var(--muted)">No nearby shops currently have extra stock matching these filters within ${state.nearbyRadius} km.</div>`
             }
           </div>
           <div class="card" style="padding:10px">
@@ -1496,7 +2032,12 @@ async function renderNearby() {
                   .map(([sm, lbl]) => `<button type="button" class="tab-btn nearby-style-btn ${state.nearbyStyleMode === sm ? "active" : ""}" data-sm="${sm}">${lbl}</button>`)
                   .join("")}
               </div>
-              <span style="font-size:12px;color:var(--muted)"><strong style="color:#2563eb">● Your Shop</strong> · <strong style="color:#16a34a">● Surplus Shop</strong></span>
+              <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+                <button type="button" class="btn secondary sm" id="nearby-fit-btn">Fit Shops</button>
+                <button type="button" class="btn secondary sm" id="nearby-me-btn">My Shop</button>
+                <button type="button" class="btn secondary sm" id="nearby-north-btn">North</button>
+                <span style="font-size:12px;color:var(--muted)"><strong style="color:#2563eb">● You</strong> · <strong style="color:#16a34a">● Surplus</strong></span>
+              </div>
             </div>
             <div id="nearby-tile-fallback" class="notice" hidden></div>
             ${!data.shop?.latitude || !data.shop?.longitude ? `<div class="notice error">Shop coordinates are missing. Please open <button type="button" class="btn secondary sm" id="nearby-go-settings">Settings &amp; Profile</button> to geocode and confirm your shop location.</div>` : ""}
@@ -1532,27 +2073,32 @@ async function renderNearby() {
       }));
       $$(".opp-reject-btn").forEach((b) => b.addEventListener("click", async () => {
         const opp = opps[Number(b.dataset.idx)];
-        b.disabled = true;
-        try {
-          await apiFetch(`/shops/${state.shop.shop_id}/kirana/opportunities/reject`, {
-            method: "POST",
-            body: JSON.stringify({
-              donor_shop_id: opp.donor_shop_id,
-              buyer_shop_id: opp.recipient_shop_id,
-              canonical_product_id: opp.canonical_product_id,
-              reason: "Rejected from Profitable Opportunities",
-            }),
-          });
-          renderNearby();
-        } catch (err) {
-          b.disabled = false;
-          alert(err.message);
-        }
+        await withBusyButton(b, async () => {
+          try {
+            await apiFetch(`/shops/${state.shop.shop_id}/kirana/opportunities/reject`, {
+              method: "POST",
+              body: JSON.stringify({
+                donor_shop_id: opp.donor_shop_id,
+                buyer_shop_id: opp.recipient_shop_id,
+                canonical_product_id: opp.canonical_product_id,
+                reason: "Rejected from Profitable Opportunities",
+              }),
+            });
+            showToast("Suggestion dismissed.");
+            renderNearby();
+          } catch (err) {
+            alert(err.message);
+          }
+        });
       }));
       return;
     }
 
     $("#nearby-search").addEventListener("input", (e) => { state.nearbySearch = e.target.value; renderNearby(); });
+    $("#nearby-cat-filter").addEventListener("change", (e) => { state.nearbyCategory = e.target.value; renderNearby(); });
+    $("#nearby-min-qty").addEventListener("input", (e) => { state.nearbyMinQty = e.target.value; renderNearby(); });
+    $("#nearby-max-price").addEventListener("input", (e) => { state.nearbyMaxPrice = e.target.value; renderNearby(); });
+    $("#nearby-sort").addEventListener("change", (e) => { state.nearbySort = e.target.value; renderNearby(); });
     $("#nearby-go-settings")?.addEventListener("click", () => navigate("settings"));
     $$(".nearby-style-btn").forEach((b) => b.addEventListener("click", () => { state.nearbyStyleMode = b.dataset.sm; renderNearby(); }));
     $$(".req-stock-btn").forEach((btn) => btn.addEventListener("click", () => openRequestStockModal(visibleMatches[Number(btn.dataset.idx)])));
@@ -1570,28 +2116,34 @@ async function renderNearby() {
         },
       });
       state.mapCtx.setGeoJSON("nearby-radius", circlePolygonGeoJSON(center[0], center[1], state.nearbyRadius));
-      state.mapCtx.map.addLayer({ id: "nearby-radius-fill", type: "fill", source: "nearby-radius", paint: { "fill-color": "#1b5e3f", "fill-opacity": 0.08 } });
-      state.mapCtx.map.addLayer({ id: "nearby-radius-ring", type: "line", source: "nearby-radius", paint: { "line-color": "#1b5e3f", "line-width": 1.6 } });
+      state.mapCtx.map.addLayer({ id: "nearby-radius-fill", type: "fill", source: "nearby-radius", paint: { "fill-color": "#287A55", "fill-opacity": 0.08 } });
+      state.mapCtx.map.addLayer({ id: "nearby-radius-ring", type: "line", source: "nearby-radius", paint: { "line-color": "#287A55", "line-width": 1.6 } });
 
       const meEl = document.createElement("div");
       meEl.className = "ml-shop-pin me";
       meEl.textContent = "Your Shop";
       state.mapCtx.addMarker(center, meEl, `<strong>Your Shop:</strong> ${esc(data.shop.name)}`);
 
-      const seen = new Set();
       const coords = [center];
-      visibleMatches.forEach((m) => {
-        if (!m.latitude || !m.longitude || seen.has(m.donor_shop_id)) return;
-        seen.add(m.donor_shop_id);
-        const pt = [Number(m.longitude), Number(m.latitude)];
+      groupedShops.forEach((sg) => {
+        if (!sg.latitude || !sg.longitude) return;
+        const pt = [Number(sg.longitude), Number(sg.latitude)];
         coords.push(pt);
         const el = document.createElement("button");
         el.type = "button";
         el.className = "ml-shop-pin surplus";
-        el.textContent = m.donor_shop_name.replace("[DEMO DATA] ", "");
-        state.mapCtx.addMarker(pt, el, `<strong>${esc(m.donor_shop_name)}</strong><br/>${esc(m.product_name)}: ${esc(formatQty(m.available_quantity, m.unit))}<br/>${esc(m.distance_km)} km away · Est. delivery ₹${esc(m.estimated_delivery_charge ?? 0)}`);
+        el.textContent = sg.donor_shop_name;
+        const topItem = sg.items[0];
+        state.mapCtx.addMarker(
+          pt,
+          el,
+          `<strong>${esc(sg.donor_shop_name)}</strong> (${esc(sg.city)})<br/>${sg.items.map((it) => `• ${esc(it.product_name)}: <strong>${esc(formatQty(it.available_quantity, it.unit))}</strong> @ ₹${esc(it.indicative_price)}`).join("<br/>")}<br/><span style="color:var(--muted)">${esc(sg.distance_km)} km away · Delivery ~₹${esc(topItem?.estimated_delivery_charge ?? 0)}</span>`
+        );
       });
       if (coords.length > 1) state.mapCtx.fitCoordinates(coords);
+      $("#nearby-fit-btn")?.addEventListener("click", () => state.mapCtx?.fitCoordinates(coords));
+      $("#nearby-me-btn")?.addEventListener("click", () => state.mapCtx?.map.easeTo({ center, zoom: 12.6 }));
+      $("#nearby-north-btn")?.addEventListener("click", () => state.mapCtx?.resetOrientation());
     }
   } catch (err) {
     if (err.message !== "Session expired") renderErrorCard(err.message, renderNearby);
@@ -1601,16 +2153,114 @@ async function renderNearby() {
 /* ==================== 6. ORDERS & TRANSFERS ==================== */
 
 async function openOrderDetailModal(txId) {
-  openModal("Order Details", `<p style="color:var(--muted)">Loading order details...</p>`);
+  openModal("Order Details", `<p style="color:var(--muted)">Loading order details...</p>`, null, { wide: true });
   try {
     const data = await apiFetch(`/shops/${state.shop.shop_id}/kirana/orders/${txId}`);
-    const lines = (data.lines || []).map((l) => `<div style="display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid #edf2ef"><span><strong>${esc(l.product_name)}</strong></span><span>${esc(formatQty(l.quantity, l.unit))}</span></div>`).join("");
-    const history = (data.history || []).map((h) => `<div style="display:flex;justify-content:space-between;font-size:13px;padding:6px 0;border-bottom:1px solid #edf2ef"><span>${esc(h.label)}</span><span style="color:var(--muted)">${esc(String(h.occurred_at || ""))}</span></div>`).join("");
+    const parties = data.parties || {};
+    const pb = data.pricing_breakdown || {};
+    const lines = (data.lines || [])
+      .map((l) => `<div style="display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid var(--border);font-size:13.5px"><span><strong>${esc(l.product_name)}</strong> (${esc(l.from_shop)} → ${esc(l.to_shop)})</span><span class="num">${esc(formatQty(l.quantity, l.unit))}${l.accepted ? ` · Accepted ${esc(formatQty(l.accepted, l.unit))}` : ""}</span></div>`)
+      .join("");
+    const history = (data.history || [])
+      .map((h) => `<div style="display:flex;justify-content:space-between;gap:12px;font-size:13px;padding:6px 0;border-bottom:1px solid var(--border)"><div><span>${esc(h.label)}</span>${h.note ? `<div style="font-size:12px;color:var(--muted)">Reason/Note: ${esc(h.note)}</div>` : ""}</div><span class="num" style="color:var(--muted);white-space:nowrap">${esc(String(h.occurred_at || ""))}</span></div>`)
+      .join("");
     $("#modal-title").textContent = `Order #${data.transaction_id}`;
-    $("#modal-body").innerHTML = `<div style="display:grid;gap:14px"><div style="font-size:13px;color:var(--muted)">Created on ${esc(data.created_at)}</div><div><h4 style="margin-bottom:6px">Items</h4>${lines || `<div style="color:var(--muted);font-size:13px">No line items recorded.</div>`}</div><div><h4 style="margin-bottom:6px">Activity History</h4>${history || `<div style="color:var(--muted);font-size:13px">No activity recorded yet.</div>`}</div></div>`;
+    $("#modal-body").innerHTML = `
+      <div style="display:grid;gap:14px">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
+          ${statusPill(String(data.state || "").replace("_", " ").toUpperCase(), data.state === "completed" ? "green" : ["rejected", "cancelled", "expired"].includes(data.state) ? "red" : "orange")}
+          <span style="font-size:12.5px;color:var(--muted)">Created on ${esc(data.created_at)} · Delivery: ${esc(data.delivery_preference || "standard")}</span>
+        </div>
+        <div class="grid-even" style="background:var(--surface-soft);padding:12px;border-radius:10px;font-size:13px">
+          <div><div style="color:var(--muted);font-size:12px">Supplying Shop (Seller)</div><strong>${esc(parties.seller_shop_name || "Supplier")}</strong></div>
+          <div><div style="color:var(--muted);font-size:12px">Receiving Shop (Buyer)</div><strong>${esc(parties.buyer_shop_name || "Buyer")}</strong></div>
+        </div>
+        <div><h4 style="margin-bottom:6px">Items</h4>${lines || `<div style="color:var(--muted);font-size:13px">No line items recorded.</div>`}</div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Pricing &amp; Settlement Breakdown</th><th class="num">Amount</th></tr></thead>
+            <tbody>
+              <tr><td>Product Value</td><td class="num">${esc(formatINR(pb.product_paise))}</td></tr>
+              <tr><td>Delivery Charge</td><td class="num">${esc(formatINR(pb.freight_paise))}</td></tr>
+              <tr><td>Platform Fee</td><td class="num">${esc(formatINR(pb.platform_paise))}</td></tr>
+              <tr><td><strong>Total Payable</strong></td><td class="num"><strong>${esc(formatINR(pb.obligations_paise))}</strong></td></tr>
+              <tr><td>Paid / Settled</td><td class="num" style="color:var(--green-dark)">${esc(formatINR(pb.amount_paid_paise))}</td></tr>
+              <tr><td>Outstanding Balance</td><td class="num"><strong>${esc(formatINR(pb.outstanding_paise))}</strong></td></tr>
+            </tbody>
+          </table>
+        </div>
+        ${data.notes ? `<div style="font-size:13px;background:var(--surface-soft);padding:10px 12px;border-radius:8px"><strong>Notes:</strong> ${esc(data.notes)}</div>` : ""}
+        <div><h4 style="margin-bottom:6px">Audit Timeline</h4>${history || `<div style="color:var(--muted);font-size:13px">No activity recorded yet.</div>`}</div>
+        ${data.can_cancel ? `<div style="display:flex;justify-content:flex-end"><button type="button" class="btn danger sm" id="od-cancel-btn">Cancel Order</button></div>` : ""}
+      </div>
+    `;
+    $("#od-cancel-btn")?.addEventListener("click", async () => {
+      const reason = prompt("Please enter a short reason to cancel this order:")?.trim();
+      if (!reason) return;
+      try {
+        await apiFetch(`/shops/${state.shop.shop_id}/kirana/orders/${data.transaction_id}/action`, {
+          method: "POST",
+          body: JSON.stringify({ action: "cancel", version: Number(data.version), note: reason }),
+        });
+        state.overviewCache = null;
+        state.inventoryCache = null;
+        closeModal();
+        showToast("Order cancelled cleanly.");
+        renderOrders();
+      } catch (err) { alert(err.message); }
+    });
   } catch (err) {
     $("#modal-body").innerHTML = `<div class="notice error">${esc(err.message)}</div>`;
   }
+}
+
+function openRejectOrderModal(card) {
+  openModal(
+    `Reject Order #${card.transaction_id}`,
+    `
+    <form id="reject-order-form" class="form-stack">
+      <div id="reject-msg" class="notice error" hidden></div>
+      <p style="font-size:13.5px;color:var(--muted)">Declining <strong>${esc(card.product_name)}</strong> (${esc(formatQty(card.quantity, card.unit))}) from <strong>${esc(card.buyer_shop_name || card.other_shop_name)}</strong>.</p>
+      <label class="field">
+        <span>Rejection Reason (required)</span>
+        <input id="reject-reason-input" type="text" placeholder="e.g., Reserved for local weekend rush" minlength="3" required />
+      </label>
+      <div style="display:flex;gap:8px;justify-content:flex-end">
+        <button type="button" class="btn secondary" id="reject-cancel-btn">Back</button>
+        <button type="submit" class="btn danger" id="reject-submit-btn">Confirm Reject</button>
+      </div>
+    </form>
+  `,
+    (modal) => {
+      $("#reject-cancel-btn", modal).addEventListener("click", closeModal);
+      $("#reject-order-form", modal).addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const reason = $("#reject-reason-input", modal).value.trim();
+        const msg = $("#reject-msg", modal);
+        if (reason.length < 3) {
+          msg.textContent = "Please provide a clear rejection reason (at least 3 characters).";
+          msg.hidden = false;
+          return;
+        }
+        await withBusyButton($("#reject-submit-btn", modal), async () => {
+          try {
+            await apiFetch(`/shops/${state.shop.shop_id}/kirana/orders/${card.transaction_id}/action`, {
+              method: "POST",
+              body: JSON.stringify({ action: "reject", version: Number(card.version), note: reason }),
+            });
+            state.overviewCache = null;
+            state.inventoryCache = null;
+            closeModal();
+            showToast("Order declined.");
+            renderOrders();
+          } catch (err) {
+            msg.textContent = err.message;
+            msg.hidden = false;
+          }
+        });
+      });
+    }
+  );
 }
 
 function openCounterOfferModal(card) {
@@ -1667,6 +2317,8 @@ async function renderOrders() {
     [...inc, ...out, ...dlv, ...pay].forEach((c) => allMap.set(c.transaction_id, c));
     const allOrders = Array.from(allMap.values());
     const awaiting = allOrders.filter((c) => c.state === "awaiting_approval");
+    const approved = allOrders.filter((c) => c.state === "scheduled");
+    const reserved = allOrders.filter((c) => c.state === "reserved");
     const completed = allOrders.filter((c) => c.state === "completed" || c.state === "delivered");
     const cancelled = allOrders.filter((c) => ["rejected", "cancelled", "expired", "failed"].includes(c.state));
     const buckets = {
@@ -1674,6 +2326,8 @@ async function renderOrders() {
       incoming: inc,
       outgoing: out,
       awaiting,
+      approved,
+      reserved,
       deliveries: dlv,
       payments: pay,
       completed,
@@ -1686,16 +2340,16 @@ async function renderOrders() {
       <article class="order-card">
         <div class="order-head">
           <div>
-            <div style="font-weight:700;font-size:16px">${esc(card.direction === "incoming" ? `From / Buyer: ${card.other_shop_name}` : `To / Supplier: ${card.other_shop_name}`)}</div>
-            <div style="font-size:14px;margin-top:2px"><strong>${esc(card.product_name)}</strong> · ${esc(formatQty(card.quantity, card.unit))}${card.total_paise ? ` · <strong>${esc(formatINR(card.total_paise))}</strong>` : ""}</div>
-            <div style="font-size:12px;color:var(--muted);margin-top:3px">Order #${card.transaction_id} · ${esc(card.created_at)}${card.eta ? ` · Estimated delivery: ${esc(card.eta)}` : ""}${card.delivery_preference ? ` · ${esc(card.delivery_preference)}` : ""}</div>
+            <div style="font-weight:700;font-size:15.5px">${esc(card.buyer_shop_name || card.other_shop_name)} ← ${esc(card.seller_shop_name || "Supplier")}</div>
+            <div style="font-size:13.5px;margin-top:2px"><strong>${esc(card.product_name)}</strong> · Req: <span class="num">${esc(formatQty(card.quantity, card.unit))}</span>${card.approved_quantity ? ` · Approved: <span class="num">${esc(formatQty(card.approved_quantity, card.unit))}</span>` : ""}${card.unit_price ? ` · ₹${esc(card.unit_price)}/${esc(card.unit)}` : ""}${card.total_paise ? ` · Total <strong class="num">${esc(formatINR(card.total_paise))}</strong>` : ""}</div>
+            <div style="font-size:12px;color:var(--muted);margin-top:3px">Order #${card.transaction_id} · ${esc(card.created_at)}${card.eta ? ` · ETA: ${esc(card.eta)}` : ""}${card.delivery_preference ? ` · ${esc(card.delivery_preference)}` : ""}</div>
             ${card.expected_earnings_paise != null ? `<div style="font-size:12px;color:var(--green-dark);margin-top:3px">Expected Earnings: <strong>${esc(formatINR(card.expected_earnings_paise))}</strong>${card.remaining_stock_after_transfer != null ? ` · Stock left after transfer: <strong>${esc(formatQty(card.remaining_stock_after_transfer, card.unit))}</strong>` : ""}</div>` : ""}
           </div>
           ${statusPill(card.status_label, card.status_label === "Completed" || card.status_label === "Delivered" ? "green" : card.status_label === "Cancelled" || card.status_label === "Rejected" ? "red" : "orange")}
         </div>
         <div class="timeline">${(card.timeline || []).map((step, idx) => `${idx > 0 ? `<span class="step-line"></span>` : ""}<span class="step-node ${step.done ? "done" : ""}"><span class="step-dot"></span><span>${esc(step.label)}</span></span>`).join("")}</div>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
-          ${card.needs_my_approval ? `<button type="button" class="btn sm order-act-btn" data-tx="${card.transaction_id}" data-ver="${card.version}" data-act="accept">Accept &amp; Reserve</button>${card.can_counter ? `<button type="button" class="btn secondary sm order-counter-btn" data-tx="${card.transaction_id}">Counter-Offer</button>` : ""}<button type="button" class="btn danger sm order-act-btn" data-tx="${card.transaction_id}" data-ver="${card.version}" data-act="reject">Reject</button>` : ""}
+          ${card.needs_my_approval ? `<button type="button" class="btn sm order-act-btn" data-tx="${card.transaction_id}" data-ver="${card.version}" data-act="accept">Approve &amp; Reserve</button>${card.can_counter ? `<button type="button" class="btn secondary sm order-counter-btn" data-tx="${card.transaction_id}">Modify / Counter</button>` : ""}<button type="button" class="btn danger sm order-reject-btn" data-tx="${card.transaction_id}">Reject</button>` : ""}
           ${card.can_prepare ? `<button type="button" class="btn secondary sm order-act-btn" data-tx="${card.transaction_id}" data-ver="${card.version}" data-act="prepare">Mark Preparing</button>` : ""}
           ${card.can_dispatch ? `<button type="button" class="btn sm order-act-btn" data-tx="${card.transaction_id}" data-ver="${card.version}" data-act="dispatch">Dispatch Order</button>` : ""}
           ${card.can_confirm_delivery ? `<button type="button" class="btn soft-green sm order-deliver-btn" data-tx="${card.transaction_id}">Confirm Delivery</button>` : ""}
@@ -1707,16 +2361,18 @@ async function renderOrders() {
 
     $("#view-root").innerHTML = `
       <div class="page-header">
-        <div><h1>Orders &amp; Transfers</h1><div class="page-sub">Accept or counter stock requests, reserve inventory, dispatch deliveries, and record payments.</div></div>
+        <div><h1>Orders &amp; Transfers</h1><div class="page-sub">Approve or counter stock requests, reserve inventory, dispatch deliveries, and record payments.</div></div>
         <div class="header-actions"><button type="button" class="btn secondary" id="orders-find-nearby">Request Nearby Stock</button></div>
       </div>
       <div class="tabs" id="orders-tabs">
         <button type="button" class="tab-btn ${state.ordersTab === "all" ? "active" : ""}" data-tab="all">All Orders (${buckets.all.length})</button>
-        <button type="button" class="tab-btn ${state.ordersTab === "incoming" ? "active" : ""}" data-tab="incoming">Incoming Requests (${buckets.incoming.length})</button>
-        <button type="button" class="tab-btn ${state.ordersTab === "outgoing" ? "active" : ""}" data-tab="outgoing">Outgoing Requests (${buckets.outgoing.length})</button>
+        <button type="button" class="tab-btn ${state.ordersTab === "incoming" ? "active" : ""}" data-tab="incoming">Incoming (${buckets.incoming.length})</button>
+        <button type="button" class="tab-btn ${state.ordersTab === "outgoing" ? "active" : ""}" data-tab="outgoing">Outgoing (${buckets.outgoing.length})</button>
         <button type="button" class="tab-btn ${state.ordersTab === "awaiting" ? "active" : ""}" data-tab="awaiting">Awaiting Approval (${buckets.awaiting.length})</button>
+        <button type="button" class="tab-btn ${state.ordersTab === "reserved" ? "active" : ""}" data-tab="reserved">Stock Reserved (${buckets.reserved.length})</button>
+        <button type="button" class="tab-btn ${state.ordersTab === "approved" ? "active" : ""}" data-tab="approved">Scheduled (${buckets.approved.length})</button>
         <button type="button" class="tab-btn ${state.ordersTab === "deliveries" ? "active" : ""}" data-tab="deliveries">In Delivery (${buckets.deliveries.length})</button>
-        <button type="button" class="tab-btn ${state.ordersTab === "payments" ? "active" : ""}" data-tab="payments">Payments (${buckets.payments.length})</button>
+        <button type="button" class="tab-btn ${state.ordersTab === "payments" ? "active" : ""}" data-tab="payments">Payment Pending (${buckets.payments.length})</button>
         <button type="button" class="tab-btn ${state.ordersTab === "completed" ? "active" : ""}" data-tab="completed">Completed (${buckets.completed.length})</button>
         <button type="button" class="tab-btn ${state.ordersTab === "cancelled" ? "active" : ""}" data-tab="cancelled">Cancelled (${buckets.cancelled.length})</button>
       </div>
@@ -1729,6 +2385,10 @@ async function renderOrders() {
     $$(".order-counter-btn").forEach((b) => b.addEventListener("click", () => {
       const card = items.find((c) => String(c.transaction_id) === String(b.dataset.tx));
       if (card) openCounterOfferModal(card);
+    }));
+    $$(".order-reject-btn").forEach((b) => b.addEventListener("click", () => {
+      const card = items.find((c) => String(c.transaction_id) === String(b.dataset.tx));
+      if (card) openRejectOrderModal(card);
     }));
     $$(".order-act-btn").forEach((b) => b.addEventListener("click", async () => {
       b.disabled = true;
@@ -1820,8 +2480,19 @@ async function renderFinances() {
       </section>
 
       <section class="grid-even">
-        <div class="card"><div class="card-title"><span>C. Pending Money</span></div><div class="list-stack" style="font-size:14px"><div style="display:flex;justify-content:space-between"><span>Pending Shop-to-Shop Payments</span><strong>${esc(formatINR(pm.pending_shop_to_shop_paise))}</strong></div><div style="display:flex;justify-content:space-between"><span>Customer Dues</span><strong>${pm.customers_owe_note ? esc(pm.customers_owe_note) : esc(formatINR(pm.customers_owe_paise))}</strong></div><div style="display:flex;justify-content:space-between"><span>Refunds / Supplier Dues</span><strong>${esc(formatINR(pm.owed_to_suppliers_paise))}</strong></div></div></div>
-        <div class="card"><div class="card-title"><span>D. Business Performance</span></div><div class="list-stack" style="font-size:14px"><div style="display:flex;justify-content:space-between"><span>Total Sales</span><strong>${esc(formatINR(perf.total_sales_paise))}</strong></div><div style="display:flex;justify-content:space-between"><span>Purchase Cost of Goods Sold</span><strong>${esc(formatINR(perf.total_purchase_cost_paise))}</strong></div><div style="display:flex;justify-content:space-between"><span>Estimated Gross Profit</span><strong style="color:var(--green-dark)">${esc(formatINR(perf.estimated_gross_profit_paise))}</strong></div><div style="display:flex;justify-content:space-between"><span>Refunds &amp; Expenses</span><strong>${esc(formatINR((perf.refunds_paise || 0) + (perf.expenses_paise || 0)))}</strong></div></div></div>
+        <div class="card"><div class="card-title"><span>C. Pending Money</span></div><div class="list-stack" style="font-size:14px"><div style="display:flex;justify-content:space-between"><span>Pending Shop-to-Shop Payments</span><strong class="num">${esc(formatINR(pm.pending_shop_to_shop_paise))}</strong></div><div style="display:flex;justify-content:space-between"><span>Customer Dues</span><strong>${pm.customers_owe_note ? esc(pm.customers_owe_note) : esc(formatINR(pm.customers_owe_paise))}</strong></div><div style="display:flex;justify-content:space-between"><span>Refunds / Supplier Dues</span><strong class="num">${esc(formatINR(pm.owed_to_suppliers_paise))}</strong></div></div></div>
+        <div class="card">
+          <div class="card-title"><span>D. Profitability &amp; Cash Flow</span></div>
+          <div class="list-stack" style="font-size:14px">
+            <div style="display:flex;justify-content:space-between"><span>Revenue (Total Sales)</span><strong class="num">${esc(formatINR(perf.total_sales_paise))}</strong></div>
+            <div style="display:flex;justify-content:space-between"><span>COGS (Cost of Goods Sold)</span><strong class="num">${esc(formatINR(perf.total_purchase_cost_paise))}</strong></div>
+            <div style="display:flex;justify-content:space-between"><span>Estimated Gross Profit (Rev - COGS)</span><strong class="num" style="color:var(--green-dark)">${esc(formatINR(perf.estimated_gross_profit_paise))}</strong></div>
+            <div style="display:flex;justify-content:space-between"><span>Operating Expenses (Delivery &amp; Fees)</span><strong class="num">${esc(formatINR(perf.operating_expenses_paise ?? perf.expenses_paise))}</strong></div>
+            <div style="display:flex;justify-content:space-between"><span>Estimated Net Profit (Gross - OpEx)</span><strong class="num">${esc(formatINR(perf.estimated_net_profit_paise))}</strong></div>
+            <div style="display:flex;justify-content:space-between;border-top:1px solid var(--border);padding-top:6px"><span>Net Cash Flow (Money In - Out)</span><strong class="num">${esc(formatINR(perf.net_cash_flow_paise))}</strong></div>
+          </div>
+          <div style="font-size:12px;color:var(--muted);margin-top:8px">${esc(perf.profit_note || "")}</div>
+        </div>
       </section>
 
       <section class="grid-2">
@@ -1829,7 +2500,59 @@ async function renderFinances() {
         <div class="card"><div class="card-title"><span>Expense Breakdown</span></div><div class="chart-box"><canvas id="fin-exp-donut"></canvas></div></div>
       </section>
       <section class="card"><div class="card-title"><span>Daily Sales &amp; Estimated Profit Trend</span></div><div class="chart-box"><canvas id="fin-daily-chart"></canvas></div></section>
+
+      <section class="card">
+        <div class="card-title" style="gap:10px">
+          <span>Transactions Ledger (${(data.transactions || []).length})</span>
+          <div class="filter-bar">
+            <input id="fin-tx-search" type="search" placeholder="Search ID, item, or party..." value="${esc(state.financeTxQuery)}" style="width:200px" />
+            <select id="fin-tx-cat" style="width:auto">
+              <option value="all" ${state.financeTxCategory === "all" ? "selected" : ""}>All Categories</option>
+              <option value="Retail Sales" ${state.financeTxCategory === "Retail Sales" ? "selected" : ""}>Retail Sales</option>
+              <option value="Stock Purchase" ${state.financeTxCategory === "Stock Purchase" ? "selected" : ""}>Stock Purchase</option>
+              <option value="Shop Transfer" ${state.financeTxCategory === "Shop Transfer" ? "selected" : ""}>Shop Transfer</option>
+            </select>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Transaction ID</th><th>Date</th><th>Description</th><th>Category</th><th>Payment Method</th><th class="num">Amount</th><th>Status</th></tr></thead>
+            <tbody id="fin-tx-tbody"></tbody>
+          </table>
+        </div>
+      </section>
     `;
+
+    function drawTxTable() {
+      const q = state.financeTxQuery.trim().toLowerCase();
+      const rows = (data.transactions || []).filter((t) => {
+        if (state.financeTxCategory !== "all" && t.category !== state.financeTxCategory) return false;
+        if (q && !`${t.transaction_id} ${t.description} ${t.category} ${t.status}`.toLowerCase().includes(q)) return false;
+        return true;
+      });
+      const tbody = $("#fin-tx-tbody");
+      if (!rows.length) {
+        tbody.innerHTML = `<tr><td colspan="7" style="color:var(--muted);text-align:center;padding:20px">No transactions match these filters in this date range.</td></tr>`;
+        return;
+      }
+      tbody.innerHTML = rows
+        .slice(0, 40)
+        .map(
+          (t) => `<tr>
+            <td class="num"><strong>${esc(t.transaction_id)}</strong></td>
+            <td class="num">${esc(t.date)}</td>
+            <td>${esc(t.description)}</td>
+            <td>${esc(t.category)}</td>
+            <td style="font-size:12.5px;color:var(--muted)">${esc(t.payment_method)}</td>
+            <td class="num" style="color:${t.direction === "in" ? "var(--green-dark)" : "var(--red)"};font-weight:700">${t.direction === "in" ? "+" : "-"}${esc(formatINR(t.amount_paise))}</td>
+            <td>${statusPill(t.status, t.status === "Received" || t.status === "Completed" || t.status === "Delivered" ? "green" : "orange")}</td>
+          </tr>`
+        )
+        .join("");
+    }
+    drawTxTable();
+    $("#fin-tx-search").addEventListener("input", (e) => { state.financeTxQuery = e.target.value; drawTxTable(); });
+    $("#fin-tx-cat").addEventListener("change", (e) => { state.financeTxCategory = e.target.value; drawTxTable(); });
 
     $$("#fin-range-tabs .tab-btn").forEach((b) => b.addEventListener("click", () => { state.financeRange = b.dataset.range; renderFinances(); }));
     $("#fin-apply-custom")?.addEventListener("click", () => { state.financeStart = $("#fin-start").value; state.financeEnd = $("#fin-end").value; renderFinances(); });
@@ -1839,19 +2562,19 @@ async function renderFinances() {
       const ive = charts.income_vs_expenses || [];
       state.charts.finIve = new Chart($("#fin-ive-chart"), {
         type: "bar",
-        data: { labels: ive.map((r) => r.label), datasets: [{ label: "Income (₹)", data: ive.map((r) => Math.round((r.income_paise || 0) / 100)), backgroundColor: "#1b5e3f", borderRadius: 4 }, { label: "Expenses (₹)", data: ive.map((r) => Math.round((r.expenses_paise || 0) / 100)), backgroundColor: "#c98a82", borderRadius: 4 }] },
+        data: { labels: ive.map((r) => r.label), datasets: [{ label: "Income (₹)", data: ive.map((r) => Math.round((r.income_paise || 0) / 100)), backgroundColor: "#287A55", borderRadius: 4 }, { label: "Expenses (₹)", data: ive.map((r) => Math.round((r.expenses_paise || 0) / 100)), backgroundColor: "#C94C4C", borderRadius: 4 }] },
         options: { responsive: true, maintainAspectRatio: false, scales: { y: { beginAtZero: true } } },
       });
       const exp = (charts.expense_breakdown || []).filter((e) => e.amount_paise > 0);
       state.charts.finExp = new Chart($("#fin-exp-donut"), {
         type: "doughnut",
-        data: { labels: exp.length ? exp.map((e) => e.label) : ["No expenses recorded"], datasets: [{ data: exp.length ? exp.map((e) => Math.round(e.amount_paise / 100)) : [1], backgroundColor: exp.length ? ["#1b5e3f", "#c27803", "#b42318"] : ["#e5e7e2"] }] },
+        data: { labels: exp.length ? exp.map((e) => e.label) : ["No expenses recorded"], datasets: [{ data: exp.length ? exp.map((e) => Math.round(e.amount_paise / 100)) : [1], backgroundColor: exp.length ? ["#287A55", "#D99A36", "#C94C4C"] : ["#E5E9E5"] }] },
         options: { responsive: true, maintainAspectRatio: false, cutout: "64%" },
       });
       const daily = charts.daily_sales_and_profit || [];
       state.charts.finDaily = new Chart($("#fin-daily-chart"), {
         type: "line",
-        data: { labels: daily.map((d) => d.date.slice(5)), datasets: [{ label: "Daily Sales (₹)", data: daily.map((d) => Math.round((d.sales_paise || 0) / 100)), borderColor: "#1b5e3f", borderWidth: 2, tension: 0.25 }, { label: "Estimated Gross Profit (₹)", data: daily.map((d) => Math.round((d.estimated_profit_paise || 0) / 100)), borderColor: "#52796f", borderWidth: 1.75, tension: 0.25 }] },
+        data: { labels: daily.map((d) => d.date.slice(5)), datasets: [{ label: "Daily Sales (₹)", data: daily.map((d) => Math.round((d.sales_paise || 0) / 100)), borderColor: "#287A55", borderWidth: 2, tension: 0.25 }, { label: "Estimated Gross Profit (₹)", data: daily.map((d) => Math.round((d.estimated_profit_paise || 0) / 100)), borderColor: "#5684B8", borderWidth: 1.75, tension: 0.25 }] },
         options: { responsive: true, maintainAspectRatio: false, scales: { y: { beginAtZero: true } } },
       });
     }
@@ -1862,23 +2585,181 @@ async function renderFinances() {
 
 /* ==================== 9. BUSINESS INSIGHTS ==================== */
 
-function renderInsights() {
-  destroyViews();
-  const id = state.shop.shop_id;
-  const reports = [
-    ["overview", "Shop Summary CSV"],
-    ["inventory", "Full Inventory & Expiry CSV"],
-    ["finance", "Income & Expenses CSV"],
-    ["slow-moving", "Slow & Dead Stock CSV"],
-    ["trends", "Product Demand & Trends CSV"],
-    ["settlements", "Orders & Payments CSV"],
-  ];
+async function renderInsights() {
+  setLoading("Loading Business Analytics...");
+  try {
+    const id = state.shop.shop_id;
+    const days = state.analyticsDays || 30;
+    const data = await apiFetch(`/shops/${id}/kirana/analytics?days=${days}`);
+    const inv = data.inventory || {};
+    const prod = data.products || {};
+    const dem = data.demand || {};
+    const sup = data.suppliers || {};
+    const xfer = data.transfers || {};
+    const logi = data.logistics || {};
+    const fin = data.financial || {};
+    const exp = data.expiry_and_wastage || {};
+    const period = data.period || {};
+    const genTime = new Date().toLocaleString("en-IN", { dateStyle: "medium", timeStyle: "short" });
+    const exportQs = period.start_date && period.end_date ? `?start=${encodeURIComponent(period.start_date)}&end=${encodeURIComponent(period.end_date)}` : "";
 
-  $("#view-root").innerHTML = `
-    <div class="page-header"><div><h1>Business Insights &amp; Downloads</h1><div class="page-sub">Download simple Excel-ready CSV reports or open advanced admin tools.</div></div></div>
-    <section class="card"><div class="card-title"><span>Download Shop Reports (CSV)</span></div><div class="grid-3">${reports.map(([slug, title]) => `<a class="btn secondary" href="/shops/${id}/analytics/reports/${slug}.csv" download>${esc(title)}</a>`).join("")}<a class="btn secondary" href="/shops/${id}/exports/analysis?format=csv" download>Complete Shop Export CSV</a></div></section>
-    <section class="card"><div class="card-title"><span>Advanced &amp; Administrator Views</span></div><p style="font-size:14px;color:var(--muted);margin-bottom:14px">Optional advanced network views for multi-shop managers and administrators.</p><div style="display:flex;gap:10px;flex-wrap:wrap"><a class="btn soft-green" href="/dashboard/map">Network Map</a><a class="btn soft-green" href="/dashboard/analytics">Detailed Business Analytics</a><a class="btn soft-green" href="/dashboard/simulation">Digital Twin Simulator</a></div></section>
-  `;
+    const reports = [
+      ["overview", "Shop Summary CSV"],
+      ["inventory", "Full Inventory & Expiry CSV"],
+      ["finance", "Income & Expenses CSV"],
+      ["slow-moving", "Slow & Dead Stock CSV"],
+      ["trends", "Product Demand & Trends CSV"],
+      ["settlements", "Orders & Payments CSV"],
+    ];
+
+    const sections = [
+      ["overview", "All Sections"],
+      ["inventory", "Inventory & Expiry"],
+      ["products", "Product Performance"],
+      ["demand", "Demand & Forecast"],
+      ["supply", "Suppliers, Transfers & Logistics"],
+      ["financial", "Financials"],
+      ["exports", "CSV Exports & Tools"],
+    ];
+    const tab = state.analyticsTab || "overview";
+
+    $("#view-root").innerHTML = `
+      <div class="page-header">
+        <div>
+          <h1>Business Analytics</h1>
+          <div class="page-sub">Shop intelligence across inventory, products, demand, suppliers, transfers, logistics, and finances (${esc(period.start_date)} to ${esc(period.end_date)}).</div>
+        </div>
+        <div class="header-actions">
+          <div class="tabs" id="an-days-tabs">
+            ${[7, 14, 30].map((d) => `<button type="button" class="tab-btn ${days === d ? "active" : ""}" data-days="${d}">${d} Days</button>`).join("")}
+          </div>
+        </div>
+      </div>
+
+      <section class="kpi-grid">
+        <div class="kpi-card tone-green"><div class="kpi-icon">↻</div><div><div class="kpi-value">${esc(inv.inventory_turnover ?? 0)}x</div><div class="kpi-label">Inventory Turnover · ${inv.days_of_inventory_remaining != null ? `${inv.days_of_inventory_remaining}d stock cover` : "Balanced"}</div></div></div>
+        <div class="kpi-card tone-green"><div class="kpi-icon">₹</div><div><div class="kpi-value">${esc(formatINR(fin.total_sales_paise))}</div><div class="kpi-label">Period Revenue · ${fin.gross_margin_pct != null ? `${fin.gross_margin_pct}% gross margin` : "Margin pending"}</div></div></div>
+        <div class="kpi-card tone-orange"><div class="kpi-icon">⏱</div><div><div class="kpi-value">${esc(formatINR(exp.expiry_exposure_value_paise))}</div><div class="kpi-label">Expiry Exposure (${esc(exp.near_expiry_count ?? 0)} items) · Waste ${esc(formatQty(exp.wasted_units ?? 0))}u</div></div></div>
+        <div class="kpi-card tone-blue"><div class="kpi-icon">🚚</div><div><div class="kpi-value">${esc(logi.avg_vehicle_utilization_pct ?? 0)}%</div><div class="kpi-label">Avg Vehicle Utilization · ${esc(logi.total_distance_km ?? 0)} km routed</div></div></div>
+      </section>
+
+      <div class="tabs" id="an-sec-tabs">
+        ${sections.map(([k, lbl]) => `<button type="button" class="tab-btn ${tab === k ? "active" : ""}" data-sec="${k}">${esc(lbl)}</button>`).join("")}
+      </div>
+
+      ${tab === "overview" || tab === "inventory" ? `
+      <section class="grid-even">
+        <div class="card">
+          <div class="card-title"><span>1. Inventory Analytics</span><span class="pill green">${esc(inv.total_products ?? 0)} SKUs</span></div>
+          <div class="list-stack" style="font-size:13.5px">
+            <div style="display:flex;justify-content:space-between"><span>Stock Value at Cost</span><strong class="num">${esc(formatINR(inv.stock_value_paise))}</strong></div>
+            <div style="display:flex;justify-content:space-between"><span>Excess Inventory Value</span><strong class="num">${esc(formatINR(inv.excess_inventory_value_paise))}</strong></div>
+            <div style="display:flex;justify-content:space-between"><span>Slow-Moving Products</span><strong class="num">${esc(inv.slow_moving_count ?? 0)} items</strong></div>
+            <div style="display:flex;justify-content:space-between"><span>Avg Days of Stock Remaining</span><strong class="num">${inv.days_of_inventory_remaining != null ? `${inv.days_of_inventory_remaining} days` : "N/A"}</strong></div>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-title"><span>8. Expiry &amp; Wastage Analytics</span><span class="pill ${exp.near_expiry_count ? "orange" : "green"}">${esc(exp.near_expiry_count ?? 0)} near expiry</span></div>
+          <div class="list-stack" style="font-size:13.5px">
+            <div style="display:flex;justify-content:space-between"><span>Stock at Expiry Risk</span><strong class="num">${esc(formatINR(exp.expiry_exposure_value_paise))}</strong></div>
+            <div style="display:flex;justify-content:space-between"><span>Recorded Wasted Units (30d)</span><strong class="num">${esc(exp.wasted_units ?? 0)} units (${esc(formatINR(exp.wasted_value_paise))})</strong></div>
+            ${(exp.items || []).slice(0, 3).map((it) => `<div style="font-size:12.5px;color:var(--muted)">• ${esc(it.product_name)}: ${esc(formatQty(it.near_expiry_qty, it.unit))} expires ${esc(it.earliest_expiry_date || "soon")}</div>`).join("")}
+          </div>
+        </div>
+      </section>` : ""}
+
+      ${tab === "overview" || tab === "products" ? `
+      <section class="grid-2">
+        <div class="card"><div class="card-title"><span>2. Product Revenue &amp; Gross Profit</span></div><div class="chart-box"><canvas id="an-prod-chart"></canvas></div></div>
+        <div class="card">
+          <div class="card-title"><span>Top &amp; Slowest SKUs (${days}d)</span></div>
+          <div class="table-wrap"><table><thead><tr><th>Top-Selling</th><th class="num">Qty</th><th class="num">Revenue</th><th class="num">Margin</th></tr></thead><tbody>
+            ${(prod.top_selling || []).map((p) => `<tr><td><strong>${esc(p.product_name)}</strong></td><td class="num">${esc(formatQty(p.quantity_sold, p.unit))}</td><td class="num">${esc(formatINR(p.revenue_paise))}</td><td class="num">${p.margin_pct != null ? `${p.margin_pct}%` : "--"}</td></tr>`).join("") || `<tr><td colspan="4" style="color:var(--muted)">No sales recorded.</td></tr>`}
+          </tbody></table></div>
+          ${(prod.lowest_selling || []).length ? `<div style="margin-top:10px;font-size:12px;color:var(--muted)"><strong>Slowest movers:</strong> ${prod.lowest_selling.map((p) => `${esc(p.product_name)} (${p.quantity_sold})`).join(", ")}</div>` : ""}
+        </div>
+      </section>` : ""}
+
+      ${tab === "overview" || tab === "demand" || tab === "supply" ? `
+      <section class="grid-even">
+        <div class="card">
+          <div class="card-title"><span>3. Demand &amp; Forecast Accuracy</span></div>
+          <div class="list-stack" style="font-size:13.5px">
+            <div style="display:flex;justify-content:space-between"><span>Expected 14-Day Total Demand</span><strong class="num">${esc(dem.expected_demand_14d_units ?? 0)} units</strong></div>
+            <div style="display:flex;justify-content:space-between"><span>Products with Stockout Risk</span><strong class="num">${esc(dem.stockout_risk_count ?? 0)} SKUs</strong></div>
+            <div style="display:flex;justify-content:space-between"><span>Prediction Variance</span><strong class="num">${dem.forecast_accuracy?.available ? `${dem.forecast_accuracy.overall_error_pct}% (${dem.forecast_accuracy.avg_unit_error}u)` : "Collecting baseline"}</strong></div>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-title"><span>4. Suppliers, 5. Transfers &amp; 6. Logistics</span></div>
+          <div class="list-stack" style="font-size:13.5px">
+            <div style="display:flex;justify-content:space-between"><span>Registered Suppliers · Avg Lead Time</span><strong class="num">${esc(sup.registered_count ?? 0)} · ${esc(sup.avg_lead_time_days ?? 2)} days</strong></div>
+            <div style="display:flex;justify-content:space-between"><span>Transfers Completed / Active</span><strong class="num">${esc(xfer.successful_transfers ?? 0)} done · ${esc(xfer.active_transfers ?? 0)} active</strong></div>
+            <div style="display:flex;justify-content:space-between"><span>Completed Transfer Volume</span><strong class="num">${esc(formatINR(xfer.completed_transfer_value_paise))}</strong></div>
+            <div style="display:flex;justify-content:space-between"><span>Cost per Delivery</span><strong class="num">${logi.cost_per_delivery_inr != null ? `₹${logi.cost_per_delivery_inr}` : "Run route plan"}</strong></div>
+          </div>
+        </div>
+      </section>` : ""}
+
+      ${tab === "overview" || tab === "financial" ? `
+      <section class="card">
+        <div class="card-title"><span>7. Financial Analytics Summary (${esc(period.start_date)} to ${esc(period.end_date)})</span></div>
+        <div class="grid-even" style="grid-template-columns:repeat(auto-fit,minmax(170px,1fr));font-size:13.5px">
+          <div><div style="color:var(--muted);font-size:12px">Revenue</div><strong class="num" style="font-size:17px">${esc(formatINR(fin.total_sales_paise))}</strong></div>
+          <div><div style="color:var(--muted);font-size:12px">COGS</div><strong class="num" style="font-size:17px">${esc(formatINR(fin.total_purchase_cost_paise))}</strong></div>
+          <div><div style="color:var(--muted);font-size:12px">Gross Profit</div><strong class="num" style="font-size:17px;color:var(--green-dark)">${esc(formatINR(fin.estimated_gross_profit_paise))}</strong></div>
+          <div><div style="color:var(--muted);font-size:12px">Net Profit (after OpEx)</div><strong class="num" style="font-size:17px">${esc(formatINR(fin.estimated_net_profit_paise))}</strong></div>
+          <div><div style="color:var(--muted);font-size:12px">Net Cash Flow</div><strong class="num" style="font-size:17px">${esc(formatINR(fin.net_cash_flow_paise))}</strong></div>
+        </div>
+      </section>` : ""}
+
+      ${tab === "overview" || tab === "exports" ? `
+      <section class="card">
+        <div class="card-title">
+          <span>Filtered CSV Report Downloads</span>
+          <span style="font-size:12px;color:var(--muted)">Filter: ${esc(period.start_date)} to ${esc(period.end_date)} · Generated ${esc(genTime)}</span>
+        </div>
+        <div class="grid-3">
+          ${reports.map(([slug, title]) => `<a class="btn secondary" href="/shops/${id}/analytics/reports/${slug}.csv${exportQs}" download>${esc(title)}</a>`).join("")}
+          <a class="btn secondary" href="/shops/${id}/kirana/inventory.csv" download>Current Stock Snapshot CSV</a>
+          <a class="btn secondary" href="/shops/${id}/exports/analysis?format=csv" download>Complete Shop Analysis CSV</a>
+        </div>
+      </section>
+      <section class="card">
+        <div class="card-title"><span>Advanced &amp; Administrator Tools</span></div>
+        <p style="font-size:13.5px;color:var(--muted);margin-bottom:12px">Network-wide geospatial monitoring, raw executive reporting, and isolated digital-twin simulations.</p>
+        <div style="display:flex;gap:10px;flex-wrap:wrap">
+          <a class="btn soft-green" href="/dashboard/map">Network Map</a>
+          <a class="btn soft-green" href="/dashboard/analytics">Detailed Business Analytics</a>
+          <a class="btn soft-green" href="/dashboard/simulation">Digital Twin Simulator</a>
+        </div>
+      </section>` : ""}
+    `;
+
+    $$("#an-days-tabs .tab-btn").forEach((b) =>
+      b.addEventListener("click", () => { state.analyticsDays = Number(b.dataset.days); renderInsights(); })
+    );
+    $$("#an-sec-tabs .tab-btn").forEach((b) =>
+      b.addEventListener("click", () => { state.analyticsTab = b.dataset.sec; renderInsights(); })
+    );
+
+    if (window.Chart && $("#an-prod-chart")) {
+      const top = prod.top_selling || [];
+      state.charts.anProd = new Chart($("#an-prod-chart"), {
+        type: "bar",
+        data: {
+          labels: top.map((p) => p.product_name),
+          datasets: [
+            { label: "Revenue (₹)", data: top.map((p) => Math.round((p.revenue_paise || 0) / 100)), backgroundColor: "#287A55", borderRadius: 4 },
+            { label: "Gross Profit (₹)", data: top.map((p) => Math.round((p.gross_profit_paise || 0) / 100)), backgroundColor: "#8FA89B", borderRadius: 4 },
+          ],
+        },
+        options: { responsive: true, maintainAspectRatio: false, scales: { y: { beginAtZero: true } } },
+      });
+    }
+  } catch (err) {
+    if (err.message !== "Session expired") renderErrorCard(err.message, renderInsights);
+  }
 }
 
 /* ==================== 10. SETTINGS & SHOP PROFILE ==================== */
@@ -2074,6 +2955,7 @@ async function init() {
     const pages = [
       { label: "Overview Dashboard", view: "home" },
       { label: "My Inventory & Stock", view: "inventory" },
+      { label: "SmartScan Camera & Barcode Entry", view: "smartscan" },
       { label: "Demand & Forecast Predictions", view: "predictions" },
       { label: "Find Stock Nearby & Profitable Transfers", view: "nearby" },
       { label: "Orders & Transfers", view: "orders" },
@@ -2119,6 +3001,27 @@ async function init() {
   } catch {
     showSetupScreen("");
   }
+}
+
+async function renderSmartScan() {
+  if (typeof state.smartscanCleanup === "function") {
+    try { state.smartscanCleanup(); } catch {}
+    state.smartscanCleanup = null;
+  }
+  setLoading("Opening SmartScan...");
+  state.smartscanCleanup = await renderSmartScanDashboard({
+    root: $("#view-root"),
+    shopId: state.shop.shop_id,
+    apiFetch,
+    formatINR,
+    formatQty,
+    onNavigate: navigate,
+    onAfterAction: () => {
+      state.inventoryCache = null;
+      state.overviewCache = null;
+    },
+    showToast,
+  });
 }
 
 init();

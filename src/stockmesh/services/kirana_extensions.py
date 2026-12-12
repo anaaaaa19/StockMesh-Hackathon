@@ -18,7 +18,13 @@ from stockmesh.optimization.geography import haversine_km
 from stockmesh.preprocessing.units import normalize_unit
 from stockmesh.services.analysis import refresh_alerts
 from stockmesh.services.execution_views import list_transactions
-from stockmesh.services.inventory import IdempotencyConflict, InventoryNotFound
+from stockmesh.services.inventory import (
+    IdempotencyConflict,
+    InsufficientStock,
+    InventoryNotFound,
+    apply_inventory_operation,
+    set_inventory_count,
+)
 from stockmesh.services.kirana import _SHOP_SELECT_COLS, _shop_dict, confirm_kirana_delivery
 
 
@@ -63,6 +69,10 @@ def _resolve_or_create_canonical(
     product_name: str,
     category: str,
     unit: str,
+    brand: str | None = None,
+    variant: str | None = None,
+    package_size: Decimal | None = None,
+    package_unit: str | None = None,
 ) -> int:
     clean_name = product_name.strip()
     if not clean_name:
@@ -83,12 +93,23 @@ def _resolve_or_create_canonical(
             "SELECT COALESCE(MAX(canonical_product_id), 1000) + 1 AS nid FROM canonical_products",
         ).fetchone()["nid"]
     )
+    pkg_sz = package_size if (package_size is not None and package_size > 0) else Decimal("1")
+    pkg_u = (package_unit or norm_unit).strip().lower()
     database.execute(
         connection,
         "INSERT INTO canonical_products "
         "(canonical_product_id, standard_name, brand, variant, package_size, package_unit, category, base_unit) "
         "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        (next_cid, clean_name, "Local", "Standard", Decimal("1"), norm_unit, (category or "general").strip().lower(), norm_unit),
+        (
+            next_cid,
+            clean_name,
+            (brand or "Unbranded").strip()[:80],
+            (variant or "Standard").strip()[:80],
+            pkg_sz,
+            pkg_u,
+            (category or "general").strip().lower(),
+            norm_unit,
+        ),
     )
     return next_cid
 
@@ -104,6 +125,11 @@ def _insert_shop_product_tx(
         raise ValueError("Product name cannot be blank")
     category = str(item.get("category") or "general").strip().lower() or "general"
     unit = _safe_normalize_unit(str(item.get("unit") or "packet"))
+    barcode = str(item.get("barcode") or "").strip() or None
+    brand = str(item.get("brand") or "").strip() or None
+    variant = str(item.get("variant") or "").strip() or None
+    pkg_size = Decimal(str(item["package_size"])) if item.get("package_size") else None
+    pkg_unit = str(item.get("package_unit") or "").strip() or None
     opening_stock = Decimal(str(item.get("opening_stock") or item.get("initial_stock") or 0))
     purchase_price = Decimal(str(item.get("purchase_price") or item.get("procurement_cost") or 0))
     selling_price = Decimal(str(item.get("selling_price") or 0))
@@ -115,8 +141,25 @@ def _insert_shop_product_tx(
     if any(not v.is_finite() or v < 0 for v in (opening_stock, purchase_price, selling_price, reorder_point)):
         raise ValueError(f"Stock quantities and prices for '{name}' must be zero or positive")
 
+    if barcode:
+        bc_dup = database.execute(
+            connection,
+            "SELECT shop_product_id FROM shop_products WHERE shop_id = ? AND barcode = ?",
+            (shop_id, barcode),
+        ).fetchone()
+        if bc_dup is not None:
+            raise IdempotencyConflict(f"Barcode {barcode} already exists in this shop")
+
     cid = _resolve_or_create_canonical(
-        database, connection, product_name=name, category=category, unit=unit
+        database,
+        connection,
+        product_name=name,
+        category=category,
+        unit=unit,
+        brand=brand,
+        variant=variant,
+        package_size=pkg_size,
+        package_unit=pkg_unit,
     )
     dup = database.execute(
         connection,
@@ -136,10 +179,10 @@ def _insert_shop_product_tx(
     database.execute(
         connection,
         "INSERT INTO shop_products "
-        "(shop_product_id, shop_id, canonical_product_id, raw_name, unit, lead_time_days, "
+        "(shop_product_id, shop_id, canonical_product_id, raw_name, unit, barcode, lead_time_days, "
         "reorder_point, selling_price, procurement_cost) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (next_sp, shop_id, cid, name, unit, max(0, lead_time_days), reorder_point, selling_price, purchase_price),
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (next_sp, shop_id, cid, name, unit, barcode, max(0, lead_time_days), reorder_point, selling_price, purchase_price),
     )
     database.execute(
         connection,
@@ -937,3 +980,56 @@ def geocode_shop_address(address: str | None, city: str, pincode: str | None = N
         "requires_confirmation": True,
         "message": "Geocoding service unreachable and city not in offline directory. Please click the map to set your shop pin.",
     }
+
+
+def bulk_update_kirana_inventory(database: Database, shop_id: int, updates: list[dict]) -> dict:
+    """Validate and apply bulk inventory adjustments with mandatory audit reasons."""
+    applied = []
+    errors = []
+    for row in updates:
+        sp_id = int(row["shop_product_id"])
+        mode = str(row["mode"]).strip().lower()
+        qty = Decimal(str(row["quantity"]))
+        reason = str(row.get("reason") or "").strip()
+        if not reason:
+            errors.append({"shop_product_id": sp_id, "error": "Adjustment reason is required"})
+            continue
+        with database.connection() as connection:
+            sp = database.execute(
+                connection,
+                "SELECT sp.shop_product_id, sp.shop_id, i.current_stock, i.reserved_stock "
+                "FROM shop_products sp JOIN inventory i USING (shop_product_id) WHERE sp.shop_product_id = ?",
+                (sp_id,),
+            ).fetchone()
+        if sp is None or int(sp["shop_id"]) != shop_id:
+            errors.append({"shop_product_id": sp_id, "error": "Product does not belong to this shop"})
+            continue
+
+        cur = Decimal(str(sp["current_stock"]))
+        res = Decimal(str(sp["reserved_stock"]))
+        avail = cur - res
+        idem = f"kirana-bulk-{shop_id}-{sp_id}-{mode}-{int(time() * 1000)}"
+        try:
+            if mode == "set":
+                if qty < res:
+                    raise InsufficientStock(f"Cannot set stock below reserved orders ({res})")
+                out = set_inventory_count(database, sp_id, qty, idempotency_key=idem, note=f"Count Correction: {reason}")
+            elif mode == "add":
+                out = apply_inventory_operation(database, sp_id, "purchase", qty, idempotency_key=idem, note=f"Stock Added: {reason}")
+            elif mode in ("damaged", "expired"):
+                if qty > avail:
+                    raise InsufficientStock(f"Cannot deduct {qty} above available stock ({avail})")
+                out = apply_inventory_operation(database, sp_id, "waste", qty, idempotency_key=idem, note=f"{mode.title()} Stock: {reason}")
+            elif mode == "reduce":
+                if qty > avail:
+                    raise InsufficientStock(f"Cannot reduce {qty} above available stock ({avail})")
+                out = apply_inventory_operation(database, sp_id, "adjustment", -qty, idempotency_key=idem, note=f"Stock Reduced: {reason}")
+            else:
+                raise ValueError(f"Unsupported adjustment mode: {mode}")
+            applied.append(out)
+        except Exception as exc:
+            errors.append({"shop_product_id": sp_id, "error": str(exc)})
+
+    if applied:
+        refresh_alerts(database, shop_id, horizons=(7, 14, 30))
+    return {"shop_id": shop_id, "updated_count": len(applied), "updated": applied, "errors": errors}

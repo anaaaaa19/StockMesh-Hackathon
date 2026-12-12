@@ -53,9 +53,9 @@ def get_kirana_nearby_v2(
         rows = database.execute(
             connection,
             "SELECT s.shop_id, s.name AS shop_name, s.city, s.latitude, s.longitude, s.is_synthetic, "
-            "sp.shop_product_id, sp.canonical_product_id, cp.standard_name AS product_name, "
+            "sp.shop_product_id, sp.canonical_product_id, cp.standard_name AS product_name, cp.category, "
             "sp.unit, sp.reorder_point, sp.procurement_cost, sp.selling_price, "
-            "i.current_stock, i.reserved_stock, "
+            "i.current_stock, i.reserved_stock, i.updated_at AS stock_updated_at, "
             "g.transferable AS geo_transferable, g.freshness AS geo_freshness "
             "FROM shop_products sp "
             "JOIN inventory i USING (shop_product_id) "
@@ -106,6 +106,7 @@ def get_kirana_nearby_v2(
             continue
 
         buyer_sell = float(mine["selling_price"])
+        buyer_supplier = float(mine["procurement_cost"] or 0.0)
         indicative_price = round((float(r["procurement_cost"]) + buyer_sell) / 2, 2)
         est_delivery = round(max(25.0, dist * 10.0), 2)
         eta_min = max(15, int(round(dist * 1.25 / 24.0 * 60.0 + 10)))
@@ -118,12 +119,15 @@ def get_kirana_nearby_v2(
             "distance_km": round(dist, 2),
             "canonical_product_id": cid,
             "product_name": r["product_name"],
+            "category": r["category"] or "Grocery",
             "unit": r["unit"],
             "available_quantity": round(surplus, 2),
             "protected_min_stock": round(protected_min, 2),
             "indicative_price": indicative_price,
+            "supplier_unit_cost": round(buyer_supplier, 2) if buyer_supplier > 0 else None,
             "estimated_delivery_charge": est_delivery,
             "eta_minutes": eta_min,
+            "stock_updated_at": str(r["stock_updated_at"] or "")[:16],
         })
 
     matches.sort(key=lambda m: (m["distance_km"], -m["available_quantity"]))
@@ -641,6 +645,84 @@ def donor_or_shop_order_action(
             )
             return {"transaction_id": transaction_id, "state": "dispatched", "status_label": "In Transit"}
 
+        if act == "cancel":
+            if cur_state not in ("awaiting_approval", "reserved", "scheduled"):
+                raise ExecutionConflict(f"Cannot cancel order once it is {cur_state}")
+            if cur_state in ("reserved", "scheduled") and line["source_product_id"] and int(line["reserved_ticks"]) > 0:
+                rel_qty = Decimal(int(line["reserved_ticks"])) / Decimal("1000")
+                apply_inventory_operation(
+                    database,
+                    int(line["source_product_id"]),
+                    "release",
+                    rel_qty,
+                    connection=connection,
+                    idempotency_key=f"kirana-rel-cancel-{transaction_id}-{now}",
+                    note=f"Released reservation on cancelled order {transaction_id}",
+                    managed_reservation=True,
+                )
+                database.execute(
+                    connection,
+                    "UPDATE execution_lines SET reserved_ticks = 0, voided = 1 WHERE transaction_id = ?",
+                    (transaction_id,),
+                )
+            database.execute(
+                connection,
+                "UPDATE execution_transactions SET state = 'cancelled' WHERE transaction_id = ?",
+                (transaction_id,),
+            )
+            database.execute(
+                connection,
+                "INSERT INTO execution_events (event_id, transaction_id, sequence, actor, event_type, from_state, to_state, occurred_epoch, detail) "
+                "VALUES (?, ?, ?, ?, 'proposal_cancelled', ?, 'cancelled', ?, ?)",
+                (uuid4().hex, transaction_id, seq, f"shop:{shop_id}", cur_state, now, dump({"note": note or "Cancelled by participant"})),
+            )
+            return {"transaction_id": transaction_id, "state": "cancelled", "status_label": "Cancelled"}
+
+        if act == "fail_delivery":
+            if cur_state not in ("scheduled", "dispatched"):
+                raise ExecutionConflict(f"Cannot mark delivery failed from state {cur_state}")
+            for ln in lines:
+                qty = Decimal(int(ln["quantity_ticks"])) / Decimal("1000")
+                if ln["source_product_id"] is not None:
+                    if int(ln["reserved_ticks"]) > 0:
+                        apply_inventory_operation(
+                            database,
+                            int(ln["source_product_id"]),
+                            "release",
+                            Decimal(int(ln["reserved_ticks"])) / Decimal("1000"),
+                            connection=connection,
+                            idempotency_key=f"kirana-fail-rel-{transaction_id}-{ln['line_id']}",
+                            note=f"Release reservation on failed delivery {transaction_id}",
+                            managed_reservation=True,
+                        )
+                    if int(ln["transit_ticks"]) > 0:
+                        apply_inventory_operation(
+                            database,
+                            int(ln["source_product_id"]),
+                            "adjustment",
+                            qty,
+                            connection=connection,
+                            idempotency_key=f"kirana-fail-rest-{transaction_id}-{ln['line_id']}",
+                            note=f"Restored stock after failed delivery {transaction_id}",
+                        )
+                database.execute(
+                    connection,
+                    "UPDATE execution_lines SET reserved_ticks = 0, transit_ticks = 0 WHERE transaction_id = ? AND line_id = ?",
+                    (transaction_id, ln["line_id"]),
+                )
+            database.execute(
+                connection,
+                "UPDATE execution_transactions SET state = 'failed' WHERE transaction_id = ?",
+                (transaction_id,),
+            )
+            database.execute(
+                connection,
+                "INSERT INTO execution_events (event_id, transaction_id, sequence, actor, event_type, from_state, to_state, occurred_epoch, detail) "
+                "VALUES (?, ?, ?, ?, 'delivery_failed', ?, 'failed', ?, ?)",
+                (uuid4().hex, transaction_id, seq, f"shop:{shop_id}", cur_state, now, dump({"note": note or "Delivery failed / returned"})),
+            )
+            return {"transaction_id": transaction_id, "state": "failed", "status_label": "Failed Delivery"}
+
         raise ValueError(f"Unsupported action: {action}")
 
 
@@ -903,8 +985,15 @@ def get_kirana_orders_v2(database: Database, shop_id: int) -> dict:
             "created_at": datetime.fromtimestamp(int(tx["created_epoch"]), IST).strftime("%d %b %Y"),
             "product_name": prod_names.get(int(fl["canonical_product_id"]), "Stock Item"),
             "quantity": qty,
+            "approved_quantity": qty if tx_state in ("reserved", "scheduled", "dispatched", "partially_delivered", "delivered", "completed") else None,
             "unit": fl["unit"],
             "unit_price": unit_price,
+            "buyer_shop_name": shop_names.get(int(fl["destination_shop_id"]), f"Shop #{fl['destination_shop_id']}").replace("[DEMO DATA] ", ""),
+            "seller_shop_name": (
+                shop_names.get(int(fl["source_shop_id"]), "Local Wholesale Supplier").replace("[DEMO DATA] ", "")
+                if fl["source_shop_id"]
+                else "Local Wholesale Supplier"
+            ),
             "other_shop_name": (
                 shop_names.get(int(fl["destination_shop_id"]), f"Shop #{fl['destination_shop_id']}")
                 if is_incoming
@@ -916,6 +1005,7 @@ def get_kirana_orders_v2(database: Database, shop_id: int) -> dict:
             "needs_my_approval": needs_my_approval,
             "can_prepare": is_incoming and tx_state == "reserved",
             "can_dispatch": is_incoming and tx_state in ("reserved", "scheduled"),
+            "can_cancel": tx_state in ("awaiting_approval", "reserved", "scheduled"),
             "can_confirm_delivery": is_outgoing and tx_state in ("dispatched", "partially_delivered"),
             "can_record_payment": is_outgoing and outstanding > 0 and tx_state in ("delivered", "partially_delivered", "disputed"),
             "can_counter": needs_my_approval and is_incoming,

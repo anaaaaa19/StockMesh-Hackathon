@@ -2,7 +2,7 @@ from datetime import date
 from decimal import Decimal
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, Response, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile
 from pydantic import BaseModel, ConfigDict, Field
 
 from stockmesh.db.database import Database
@@ -11,6 +11,7 @@ from stockmesh.services.kirana import (
     SESSION_COOKIE_NAME,
     SESSION_TTL_DAYS,
     create_shop_session,
+    get_kirana_analytics,
     get_kirana_finances,
     get_kirana_inventory,
     get_kirana_order_detail,
@@ -23,6 +24,7 @@ from stockmesh.services.kirana import (
 )
 from stockmesh.services.kirana_extensions import (
     add_kirana_product,
+    bulk_update_kirana_inventory,
     delete_kirana_product,
     get_sample_catalog,
     import_kirana_inventory_csv,
@@ -51,6 +53,15 @@ from stockmesh.services.kirana_routing import (
     upsert_kirana_vehicle,
 )
 from stockmesh.services.kirana_extensions import geocode_shop_address
+from stockmesh.services.inventory import InventoryNotFound
+from stockmesh.services.smartscan import (
+    SmartScanConflictError,
+    SmartScanValidationError,
+    analyze_product_scan,
+    confirm_smartscan_product,
+    get_smartscan_status,
+    save_smartscan_feedback,
+)
 from stockmesh.services.kirana_transfers import (
     confirm_kirana_delivery_v2,
     create_kirana_nearby_request_v2,
@@ -75,7 +86,12 @@ class RegisterProductInput(BaseModel):
 
     product_name: str = Field(min_length=1, max_length=200)
     category: str = Field(default="general", max_length=80)
+    brand: str | None = Field(default=None, max_length=80)
+    variant: str | None = Field(default=None, max_length=80)
     unit: str = Field(default="packet", max_length=32)
+    package_size: float | None = Field(default=None, gt=0)
+    package_unit: str | None = Field(default=None, max_length=24)
+    barcode: str | None = Field(default=None, max_length=64)
     opening_stock: float = Field(default=0, ge=0)
     purchase_price: float = Field(default=0, ge=0)
     selling_price: float = Field(default=0, ge=0)
@@ -159,7 +175,12 @@ class ManualPurchaseOrderBody(BaseModel):
 class PurchaseOrderStatusBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    status: Literal["pending", "confirmed", "dispatched", "received", "cancelled"]
+    status: Literal["pending", "confirmed", "dispatched", "partially_received", "received", "cancelled"]
+    received_quantity: Decimal | None = Field(default=None, gt=0)
+    damaged_quantity: Decimal | None = Field(default=None, ge=0)
+    shortage_quantity: Decimal | None = Field(default=None, ge=0)
+    delivery_notes: str | None = Field(default=None, max_length=300)
+    idempotency_key: str | None = Field(default=None, max_length=120)
 
 
 class NearbyStockRequestBody(BaseModel):
@@ -176,11 +197,26 @@ class NearbyStockRequestBody(BaseModel):
 class OrderActionBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    action: Literal["accept", "reject", "counter", "prepare", "dispatch"]
+    action: Literal["accept", "reject", "cancel", "counter", "prepare", "dispatch", "fail_delivery"]
     version: int | None = Field(default=None, gt=0)
     counter_quantity: Decimal | None = Field(default=None, gt=0)
     counter_price: Decimal | None = Field(default=None, gt=0)
     note: str | None = Field(default=None, max_length=400)
+
+
+class BulkInventoryItemBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    shop_product_id: int = Field(gt=0)
+    mode: Literal["add", "reduce", "set", "damaged", "expired"]
+    quantity: Decimal = Field(ge=0)
+    reason: str = Field(min_length=2, max_length=240)
+
+
+class BulkInventoryUpdateBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    updates: list[BulkInventoryItemBody] = Field(min_length=1, max_length=100)
 
 
 class RejectOpportunityBody(BaseModel):
@@ -213,6 +249,7 @@ class RouteOptimizeBody(BaseModel):
 
     objective: Literal["balanced", "distance", "time", "vehicles"] = "balanced"
     use_osrm: bool = False
+    transaction_ids: list[str] | None = None
 
 
 class GeocodeAddressBody(BaseModel):
@@ -221,6 +258,46 @@ class GeocodeAddressBody(BaseModel):
     address: str | None = Field(default=None, max_length=280)
     city: str = Field(min_length=1, max_length=100)
     pincode: str | None = Field(default=None, max_length=20)
+
+
+class SmartScanConfirmBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["auto", "add_to_existing", "create_new"] = "auto"
+    existing_shop_product_id: int | None = Field(default=None, gt=0)
+    product_name: str = Field(default="", max_length=200)
+    category: str = Field(default="general", max_length=80)
+    brand: str | None = Field(default=None, max_length=80)
+    variant: str | None = Field(default=None, max_length=80)
+    unit: str = Field(default="packet", max_length=32)
+    package_size: float | None = Field(default=None, gt=0)
+    package_unit: str | None = Field(default=None, max_length=24)
+    barcode: str | None = Field(default=None, max_length=64)
+    quantity: float = Field(default=0, ge=0)
+    purchase_price: float = Field(default=0, ge=0)
+    selling_price: float = Field(default=0, ge=0)
+    reorder_point: float = Field(default=5, ge=0)
+    lead_time_days: int = Field(default=2, ge=0, le=30)
+    expiry_date: str | None = Field(default=None, max_length=20)
+    update_prices: bool = False
+    idempotency_key: str | None = Field(default=None, max_length=120)
+    note: str | None = Field(default=None, max_length=240)
+
+
+class SmartScanFeedbackBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    barcode: str | None = Field(default=None, max_length=64)
+    ocr_text_snippet: str | None = Field(default=None, max_length=300)
+    suggested_category: str | None = Field(default=None, max_length=80)
+    suggested_brand: str | None = Field(default=None, max_length=80)
+    suggested_product: str | None = Field(default=None, max_length=200)
+    corrected_category: str | None = Field(default=None, max_length=80)
+    corrected_brand: str | None = Field(default=None, max_length=80)
+    corrected_product: str | None = Field(default=None, max_length=200)
+    is_correct: bool = True
+    confidence_tier: Literal["HIGH", "MEDIUM", "LOW"] = "LOW"
+    detection_method: str | None = Field(default=None, max_length=80)
 
 
 def kirana_router(database, shop_access):
@@ -297,8 +374,8 @@ def kirana_router(database, shop_access):
         return update_shop_profile(db, shop_id, **body.model_dump())
 
     @router.get("/shops/{shop_id}/kirana/overview", dependencies=[Scope])
-    def overview(shop_id: int, db: Db):
-        return get_kirana_overview(db, shop_id)
+    def overview(shop_id: int, db: Db, days: int = Query(default=7, ge=7, le=30)):
+        return get_kirana_overview(db, shop_id, days=days)
 
     @router.get("/shops/{shop_id}/kirana/inventory", dependencies=[Scope])
     def inventory(shop_id: int, db: Db):
@@ -349,6 +426,10 @@ def kirana_router(database, shop_access):
             raise HTTPException(status_code=413, detail="CSV file exceeds 2 MB limit")
         return import_kirana_inventory_csv(db, shop_id, raw)
 
+    @router.post("/shops/{shop_id}/kirana/inventory/bulk", dependencies=[Scope])
+    def bulk_inventory_update(shop_id: int, body: BulkInventoryUpdateBody, db: Db):
+        return bulk_update_kirana_inventory(db, shop_id, [item.model_dump() for item in body.updates])
+
     @router.get("/shops/{shop_id}/kirana/products/{shop_product_id}", dependencies=[Scope])
     def product_detail(shop_id: int, shop_product_id: int, db: Db):
         return get_kirana_product_detail(db, shop_id, shop_product_id)
@@ -372,7 +453,17 @@ def kirana_router(database, shop_access):
 
     @router.post("/shops/{shop_id}/kirana/purchase-orders/{purchase_id}/status", dependencies=[Scope])
     def update_po_status(shop_id: int, purchase_id: int, body: PurchaseOrderStatusBody, db: Db):
-        return update_kirana_purchase_order_status(db, shop_id, purchase_id, body.status)
+        return update_kirana_purchase_order_status(
+            db,
+            shop_id,
+            purchase_id,
+            body.status,
+            received_quantity=body.received_quantity,
+            damaged_quantity=body.damaged_quantity,
+            shortage_quantity=body.shortage_quantity,
+            delivery_notes=body.delivery_notes,
+            idempotency_key=body.idempotency_key,
+        )
 
     @router.get("/shops/{shop_id}/kirana/suppliers", dependencies=[Scope])
     def get_suppliers(shop_id: int, db: Db):
@@ -516,11 +607,15 @@ def kirana_router(database, shop_access):
 
     @router.post("/shops/{shop_id}/kirana/transport/optimize", dependencies=[Scope])
     def optimize_routes(shop_id: int, body: RouteOptimizeBody, db: Db):
-        return generate_kirana_route_plan(db, shop_id, objective=body.objective, use_osrm=body.use_osrm)
+        return generate_kirana_route_plan(
+            db, shop_id, objective=body.objective, use_osrm=body.use_osrm, transaction_ids=body.transaction_ids
+        )
 
     @router.post("/shops/{shop_id}/kirana/transport/simulate", dependencies=[Scope])
     def simulate_routes(shop_id: int, body: RouteOptimizeBody, db: Db):
-        return simulate_kirana_route_plan(db, shop_id, objective=body.objective, use_osrm=body.use_osrm)
+        return simulate_kirana_route_plan(
+            db, shop_id, objective=body.objective, use_osrm=body.use_osrm, transaction_ids=body.transaction_ids
+        )
 
     @router.post("/shops/{shop_id}/kirana/transport/plans/{plan_id}/confirm", dependencies=[Scope])
     def confirm_route_plan(shop_id: int, plan_id: str, db: Db):
@@ -539,5 +634,67 @@ def kirana_router(database, shop_access):
         end: date | None = Query(default=None),
     ):
         return get_kirana_finances(db, shop_id, range_key=range, start_date=start, end_date=end)
+
+    @router.get("/shops/{shop_id}/kirana/analytics", dependencies=[Scope])
+    def analytics(
+        shop_id: int,
+        db: Db,
+        days: int = Query(default=30, ge=1, le=90),
+        start: date | None = Query(default=None),
+        end: date | None = Query(default=None),
+    ):
+        return get_kirana_analytics(db, shop_id, days=days, start_date=start, end_date=end)
+
+    @router.get("/api/smartscan/status")
+    def smartscan_global_status():
+        return get_smartscan_status()
+
+    @router.get("/shops/{shop_id}/kirana/smartscan/status", dependencies=[Scope])
+    def smartscan_shop_status(shop_id: int):
+        return {"shop_id": shop_id, **get_smartscan_status()}
+
+    @router.post("/shops/{shop_id}/kirana/smartscan/analyze", dependencies=[Scope])
+    async def smartscan_analyze(
+        shop_id: int,
+        db: Db,
+        file: UploadFile | None = File(default=None),
+        barcode: str | None = Form(default=None),
+        ocr_text_hint: str | None = Form(default=None),
+    ):
+        image_bytes = await file.read() if file is not None else None
+        try:
+            return analyze_product_scan(
+                db,
+                shop_id,
+                image_bytes=image_bytes,
+                filename=file.filename if file is not None else None,
+                barcode=barcode,
+                ocr_text_hint=ocr_text_hint,
+            )
+        except SmartScanValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except InventoryNotFound as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.post("/shops/{shop_id}/kirana/smartscan/confirm", dependencies=[Scope])
+    def smartscan_confirm(shop_id: int, body: SmartScanConfirmBody, db: Db):
+        try:
+            return confirm_smartscan_product(db, shop_id, body.model_dump())
+        except SmartScanConflictError as exc:
+            raise HTTPException(
+                status_code=409,
+                detail={"message": str(exc), "existing_product": exc.existing_product},
+            ) from exc
+        except SmartScanValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except InventoryNotFound as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.post("/shops/{shop_id}/kirana/smartscan/feedback", dependencies=[Scope])
+    def smartscan_feedback(shop_id: int, body: SmartScanFeedbackBody, db: Db):
+        try:
+            return save_smartscan_feedback(db, shop_id, body.model_dump())
+        except InventoryNotFound as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     return router

@@ -4,7 +4,8 @@ from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 import hashlib
-from math import ceil
+import json
+from math import ceil, sqrt
 import secrets
 from time import time
 from types import SimpleNamespace
@@ -378,7 +379,9 @@ def _build_inventory_items(database: Database, shop_id: int, report: dict) -> li
     return items
 
 
-def get_kirana_overview(database: Database, shop_id: int) -> dict:
+def get_kirana_overview(database: Database, shop_id: int, *, days: int = 7) -> dict:
+    if days not in (7, 14, 30):
+        days = 7
     today = date.today()
     report = analyze_shop_inventory(database, shop_id, requested_horizon_days=7)
     items = _build_inventory_items(database, shop_id, report)
@@ -396,7 +399,7 @@ def get_kirana_overview(database: Database, shop_id: int) -> dict:
             "FROM historical_sales h JOIN shop_products sp USING (shop_product_id) "
             "WHERE sp.shop_id = ? AND h.sale_date >= ? "
             "GROUP BY h.sale_date ORDER BY h.sale_date",
-            (shop_id, (today - timedelta(days=13)).isoformat()),
+            (shop_id, (today - timedelta(days=29)).isoformat()),
         ).fetchall()
         top_products = database.execute(
             connection,
@@ -408,7 +411,7 @@ def get_kirana_overview(database: Database, shop_id: int) -> dict:
             "WHERE sp.shop_id = ? AND h.sale_date >= ? "
             "GROUP BY sp.shop_product_id, cp.standard_name, cp.category, sp.unit "
             "ORDER BY qty DESC LIMIT 5",
-            (shop_id, (today - timedelta(days=6)).isoformat()),
+            (shop_id, (today - timedelta(days=days - 1)).isoformat()),
         ).fetchall()
         alerts = database.execute(
             connection,
@@ -420,11 +423,27 @@ def get_kirana_overview(database: Database, shop_id: int) -> dict:
         ).fetchall()
         movements = database.execute(
             connection,
-            "SELECT m.movement_id, m.movement_type, m.quantity_delta, m.occurred_at, m.note, "
+            "SELECT m.movement_id, m.shop_product_id, m.movement_type, m.quantity_delta, m.occurred_at, m.note, "
             "cp.standard_name AS product_name, sp.unit "
             "FROM inventory_movements m JOIN shop_products sp USING (shop_product_id) "
             "JOIN canonical_products cp USING (canonical_product_id) "
             "WHERE sp.shop_id = ? ORDER BY m.movement_id DESC LIMIT 6",
+            (shop_id,),
+        ).fetchall()
+        recent_pos = database.execute(
+            connection,
+            "SELECT ip.purchase_id, ip.order_number, ip.quantity_ordered, ip.ordered_at, "
+            "COALESCE(ip.lifecycle_status, ip.status) AS eff_status, cp.standard_name AS product_name, sp.unit "
+            "FROM incoming_purchases ip JOIN shop_products sp USING (shop_product_id) "
+            "JOIN canonical_products cp USING (canonical_product_id) "
+            "WHERE ip.shop_id = ? ORDER BY ip.purchase_id DESC LIMIT 4",
+            (shop_id,),
+        ).fetchall()
+        recent_xfers = database.execute(
+            connection,
+            "SELECT t.transaction_id, t.state, t.created_epoch "
+            "FROM execution_transactions t JOIN execution_participants p USING (transaction_id) "
+            "WHERE p.shop_id = ? ORDER BY t.created_epoch DESC LIMIT 4",
             (shop_id,),
         ).fetchall()
         open_pos = database.execute(
@@ -455,37 +474,67 @@ def get_kirana_overview(database: Database, shop_id: int) -> dict:
         dist_counts[item["status"]] += 1
 
     suggestions = []
-    for item in sorted(items, key=lambda x: x["expected_shortage"], reverse=True):
+    for item in sorted(items, key=lambda x: (x["expected_shortage"], x["near_expiry_qty"]), reverse=True):
         if item["expected_shortage"] > 0:
             qty = max(1, int(ceil(item["expected_shortage"])))
+            est_rev = paise(Decimal(str(qty)) * Decimal(str(item.get("selling_price") or 0)))
             suggestions.append({
                 "kind": "restock",
                 "tone": "orange",
-                "title": f"{item['product_name']} is running low",
-                "detail": f"Keep {qty} more {item['unit']} ready for upcoming customer demand.",
+                "title": f"{item['product_name']} needs replenishment",
+                "what_happened": f"Only {int(item['stock_available'])} {item['unit']} available vs expected demand.",
+                "why_it_matters": f"Shortfall risk of {qty} {item['unit']} over the upcoming sales cycle.",
+                "detail": f"Keep {qty} more {item['unit']} ready (protects ~₹{round(est_rev / 100)} in retail sales).",
+                "recommended_qty": qty,
+                "expected_benefit_paise": est_rev if est_rev > 0 else None,
                 "action_label": "Buy Stock",
                 "target_view": "buy",
                 "shop_product_id": item["shop_product_id"],
+                "canonical_product_id": item["canonical_product_id"],
+            })
+        elif item["near_expiry_qty"] > 0:
+            qty = int(ceil(item["near_expiry_qty"]))
+            val_at_risk = paise(Decimal(str(qty)) * Decimal(str(item.get("selling_price") or 0)))
+            suggestions.append({
+                "kind": "expiry",
+                "tone": "orange",
+                "title": f"{item['product_name']} approaching expiry",
+                "what_happened": f"{qty} {item['unit']} expire on {item.get('earliest_expiry_date') or 'soon'}.",
+                "why_it_matters": "Promotions or nearby sharing prevent spoilage write-offs.",
+                "detail": f"Prioritize selling or sharing {qty} {item['unit']} before {item.get('earliest_expiry_date') or 'expiry'}.",
+                "recommended_qty": qty,
+                "expected_benefit_paise": val_at_risk if val_at_risk > 0 else None,
+                "action_label": "Inspect Batch",
+                "target_view": "inventory",
+                "shop_product_id": item["shop_product_id"],
+                "canonical_product_id": item["canonical_product_id"],
             })
         elif item["extra_stock_to_share"] >= 2:
+            qty = int(item["extra_stock_to_share"])
+            est_gain = paise(Decimal(str(qty)) * Decimal(str(item.get("selling_price") or item.get("purchase_price") or 0)) * Decimal("0.15"))
             suggestions.append({
                 "kind": "share",
                 "tone": "green",
                 "title": f"Extra stock of {item['product_name']}",
-                "detail": f"{int(item['extra_stock_to_share'])} {item['unit']} can be shared with nearby shops.",
-                "action_label": "View Nearby",
+                "what_happened": f"{qty} {item['unit']} above your protected minimum stock.",
+                "why_it_matters": "Nearby shops with shortages can buy this surplus at a margin.",
+                "detail": f"Share up to {qty} {item['unit']} with nearby stores.",
+                "recommended_qty": qty,
+                "expected_benefit_paise": est_gain if est_gain > 0 else None,
+                "action_label": "Find Nearby",
                 "target_view": "nearby",
                 "shop_product_id": item["shop_product_id"],
+                "canonical_product_id": item["canonical_product_id"],
             })
         if len(suggestions) >= 6:
             break
 
     movement_labels = {
-        "sale": "Sold",
+        "sale": "Sale Recorded",
         "purchase_received": "Stock Added",
-        "waste": "Recorded Spoilage",
-        "adjustment": "Stock Count Adjusted",
-        "reservation": "Reserved for Transfer",
+        "waste": "Spoilage / Damage",
+        "adjustment": "Stock Adjusted",
+        "reservation": "Stock Reserved",
         "reservation_release": "Reservation Released",
         "initial_stock": "Opening Stock",
     }
@@ -496,9 +545,50 @@ def get_kirana_overview(database: Database, shop_id: int) -> dict:
         "stale_forecast": "Needs Recent Sales",
     }
 
+    combined_activity = [
+        {
+            "id": f"mv-{m['movement_id']}",
+            "kind": "movement",
+            "title": m["product_name"],
+            "action": movement_labels.get(m["movement_type"], m["movement_type"]),
+            "badge": f"{'+' if float(m['quantity_delta']) >= 0 else ''}{float(m['quantity_delta']):g} {m['unit']}",
+            "tone": "green" if float(m["quantity_delta"]) >= 0 else "grey",
+            "occurred_at": str(m["occurred_at"])[:10],
+            "target_view": "inventory",
+            "target_id": int(m["shop_product_id"]),
+        }
+        for m in movements
+    ]
+    for po in recent_pos[:3]:
+        combined_activity.append({
+            "id": f"po-{po['purchase_id']}",
+            "kind": "purchase_order",
+            "title": f"PO {po['order_number']} · {po['product_name']}",
+            "action": f"Purchase Order ({str(po['eff_status']).replace('_', ' ').title()})",
+            "badge": f"{float(po['quantity_ordered']):g} {po['unit']}",
+            "tone": "blue",
+            "occurred_at": str(po["ordered_at"])[:10],
+            "target_view": "buy",
+            "target_id": int(po["purchase_id"]),
+        })
+    for tx in recent_xfers[:3]:
+        combined_activity.append({
+            "id": f"tx-{tx['transaction_id']}",
+            "kind": "transfer",
+            "title": f"Transfer #{tx['transaction_id'][:8]}",
+            "action": str(tx["state"]).replace("_", " ").title(),
+            "badge": str(tx["state"]).replace("_", " ").title(),
+            "tone": "green" if tx["state"] in ("completed", "delivered") else "orange",
+            "occurred_at": datetime.fromtimestamp(int(tx["created_epoch"]), IST).strftime("%Y-%m-%d"),
+            "target_view": "orders",
+            "target_id": tx["transaction_id"],
+        })
+    combined_activity.sort(key=lambda x: x["occurred_at"], reverse=True)
+
     return {
         "shop": _shop_dict(shop),
         "as_of_date": today.isoformat(),
+        "trend_days": days,
         "summary": {
             "todays_sales_paise": int(latest_sale["value_paise"]),
             "todays_sales_date": latest_sale["sale_date"],
@@ -513,7 +603,7 @@ def get_kirana_overview(database: Database, shop_id: int) -> dict:
         },
         "sales_trend": [
             {"date": r["sale_date"], "sales_paise": int(r["value_paise"]), "quantity": float(r["qty"])}
-            for r in sales_by_day[-7:]
+            for r in sales_by_day[-days:]
         ],
         "stock_distribution": [
             {"status": s, "count": dist_counts[s], "tone": _simple_status_tone(s)}
@@ -541,17 +631,7 @@ def get_kirana_overview(database: Database, shop_id: int) -> dict:
             }
             for a in alerts
         ],
-        "recent_activity": [
-            {
-                "id": int(m["movement_id"]),
-                "product_name": m["product_name"],
-                "action": movement_labels.get(m["movement_type"], m["movement_type"]),
-                "quantity_delta": float(m["quantity_delta"]),
-                "unit": m["unit"],
-                "occurred_at": str(m["occurred_at"]),
-            }
-            for m in movements
-        ],
+        "recent_activity": combined_activity[:10],
         "suggestions": suggestions,
     }
 
@@ -578,10 +658,16 @@ def get_kirana_inventory(database: Database, shop_id: int) -> dict:
 
 
 def get_kirana_product_detail(database: Database, shop_id: int, shop_product_id: int) -> dict:
-    inventory = get_kirana_inventory(database, shop_id)
-    product = next((p for p in inventory["products"] if p["shop_product_id"] == shop_product_id), None)
+    report = analyze_shop_inventory(database, shop_id, requested_horizon_days=7)
+    items = _build_inventory_items(database, shop_id, report)
+    product = next((p for p in items if p["shop_product_id"] == shop_product_id), None)
     if product is None:
         raise InventoryNotFound("Product does not belong to the requested shop")
+    report_item = next((r for r in report["products"] if int(r["shop_product_id"]) == shop_product_id), {})
+    sell = float(product.get("selling_price") or 0)
+    cost = float(product.get("purchase_price") or 0)
+    margin_per_unit = round(sell - cost, 2) if sell > 0 else None
+    profit_margin_pct = round((sell - cost) / sell * 100.0, 1) if sell > 0 else None
     with database.connection() as connection:
         movements = database.execute(
             connection,
@@ -603,8 +689,9 @@ def get_kirana_product_detail(database: Database, shop_id: int, shop_product_id:
         ).fetchall()
         orders = database.execute(
             connection,
-            "SELECT purchase_id, order_number, quantity_ordered, quantity_received, expected_at, status "
-            "FROM incoming_purchases WHERE shop_product_id = ? ORDER BY purchase_id DESC LIMIT 6",
+            "SELECT purchase_id, order_number, quantity_ordered, quantity_received, expected_at, status, "
+            "COALESCE(lifecycle_status, status) AS lifecycle_status, supplier_name, unit_cost "
+            "FROM incoming_purchases WHERE shop_product_id = ? ORDER BY purchase_id DESC LIMIT 8",
             (shop_product_id,),
         ).fetchall()
 
@@ -615,10 +702,35 @@ def get_kirana_product_detail(database: Database, shop_id: int, shop_product_id:
         if product["extra_stock_to_share"] > 0
         else "Stock level looks balanced for upcoming sales."
     )
+    movement_labels = {
+        "sale": "Sold",
+        "purchase_received": "Stock Added",
+        "waste": "Damaged / Spoiled",
+        "adjustment": "Stock Correction",
+        "reservation": "Reserved for Order",
+        "reservation_release": "Reservation Released",
+        "initial_stock": "Opening Stock",
+    }
     return {
-        "product": product,
+        "product": {
+            **product,
+            "margin_per_unit": margin_per_unit,
+            "profit_margin_pct": profit_margin_pct,
+        },
         "advice": advice,
-        "movements": [dict(r) for r in movements],
+        "forecast_summary": {
+            "horizon_days": int(report_item.get("forecast_horizon_days") or 7),
+            "predicted_demand": round(float(report_item.get("predicted_demand") or 0.0), 2),
+            "safety_stock": round(float(report_item.get("safety_stock") or product.get("min_stock_to_keep") or 0.0), 2),
+            "status_label": FORECAST_STATUS_LABELS.get(report_item.get("forecast_status", "BASELINE"), "Standard Sales Estimate"),
+        },
+        "movements": [
+            {
+                **dict(r),
+                "action": movement_labels.get(r["movement_type"], r["movement_type"].replace("_", " ").title()),
+            }
+            for r in movements
+        ],
         "recent_sales": [dict(r) for r in reversed(sales)],
         "lots": [dict(r) for r in lots],
         "purchases": [dict(r) for r in orders],
@@ -685,11 +797,14 @@ def get_kirana_predictions(
             explanation = "Steady customer demand expected based on your recent sales."
 
         rec_buy = int(ceil(prod["shortage"])) if prod["shortage"] > 0 else 0
+        safety = round(float(prod.get("safety_stock") or prod.get("reorder_point") or 0.0), 1)
         product_cards.append({
             "shop_product_id": sp_id,
+            "canonical_product_id": int(prod.get("canonical_product_id") or 0),
             "product_name": prod["product_name"],
             "unit": prod["unit"],
             "current_stock": round(float(prod["available_stock"]), 2),
+            "safety_stock": safety,
             "expected_demand": round(pred_total, 1),
             "expected_shortage": round(float(prod["shortage"]), 1),
             "recommended_buy": rec_buy,
@@ -699,6 +814,56 @@ def get_kirana_predictions(
             "status_label": FORECAST_STATUS_LABELS.get(status, "Standard Sales Estimate"),
             "raw_status": status,
         })
+
+    # Compute empirical forecast accuracy vs historical actuals using persisted 7-day forecasts
+    with database.connection() as connection:
+        eval_rows = database.execute(
+            connection,
+            "SELECT f.shop_product_id, f.as_of_date, f.horizon_days, f.predicted_demand, "
+            "  (SELECT COALESCE(SUM(h.quantity_sold), 0) FROM historical_sales h "
+            "   WHERE h.shop_product_id = f.shop_product_id "
+            "   AND h.sale_date > f.as_of_date "
+            "   AND h.sale_date <= date(f.as_of_date, '+' || f.horizon_days || ' days')) AS actual_qty "
+            "FROM forecasts f JOIN shop_products sp USING (shop_product_id) "
+            "WHERE sp.shop_id = ? AND date(f.as_of_date, '+' || f.horizon_days || ' days') <= ? "
+            "ORDER BY f.as_of_date DESC LIMIT 240",
+            (shop_id, today.isoformat()),
+        ).fetchall()
+
+    abs_errs, sq_errs, actuals_sum, per_sp_daily_err = [], [], 0.0, defaultdict(list)
+    for er in eval_rows:
+        pred_v = float(er["predicted_demand"])
+        act_v = float(er["actual_qty"] or 0.0)
+        h_d = max(1, int(er["horizon_days"]))
+        err = abs(pred_v - act_v)
+        abs_errs.append(err)
+        sq_errs.append((pred_v - act_v) ** 2)
+        actuals_sum += act_v
+        per_sp_daily_err[int(er["shop_product_id"])].append(err / h_d)
+
+    if abs_errs and actuals_sum > 0:
+        avg_diff = round(sum(abs_errs) / len(abs_errs), 2)
+        spread_diff = round(sqrt(sum(sq_errs) / len(sq_errs)), 2)
+        variance_pct = round(sum(abs_errs) / actuals_sum * 100.0, 1)
+        daily_band_total = sum((sum(v) / len(v)) for v in per_sp_daily_err.values())
+        forecast_quality = {
+            "available": True,
+            "sample_count": len(abs_errs),
+            "avg_unit_error": avg_diff,
+            "spread_unit_error": spread_diff,
+            "overall_error_pct": variance_pct,
+            "summary_text": f"On average, past forecasts differed from actual sales by {avg_diff} units per product window ({variance_pct}% overall variance across {len(abs_errs)} checks).",
+        }
+    else:
+        daily_band_total = 0.0
+        forecast_quality = {
+            "available": False,
+            "sample_count": len(abs_errs),
+            "avg_unit_error": None,
+            "spread_unit_error": None,
+            "overall_error_pct": None,
+            "summary_text": "Accuracy metrics appear automatically once historical predictions overlap with completed sales windows.",
+        }
 
     def _bucket_label(d: date) -> str:
         if grain == "month":
@@ -714,14 +879,24 @@ def get_kirana_predictions(
             continue
         hist_buckets[_bucket_label(d)] += hist_by_day[d]
     fut_buckets = defaultdict(float)
+    fut_counts = defaultdict(int)
     for d in sorted(future_by_day):
-        fut_buckets[_bucket_label(d)] += future_by_day[d]
+        lbl = _bucket_label(d)
+        fut_buckets[lbl] += future_by_day[d]
+        fut_counts[lbl] += 1
 
     timeline = []
     for label, qty in hist_buckets.items():
-        timeline.append({"label": label, "past_sales": round(qty, 1), "expected_sales": None})
+        timeline.append({"label": label, "past_sales": round(qty, 1), "expected_sales": None, "expected_low": None, "expected_high": None})
     for label, qty in fut_buckets.items():
-        timeline.append({"label": label, "past_sales": None, "expected_sales": round(qty, 1)})
+        band = round(daily_band_total * max(1, fut_counts[label]), 1) if forecast_quality["available"] and daily_band_total > 0 else None
+        timeline.append({
+            "label": label,
+            "past_sales": None,
+            "expected_sales": round(qty, 1),
+            "expected_low": round(max(0.0, qty - band), 1) if band is not None else None,
+            "expected_high": round(qty + band, 1) if band is not None else None,
+        })
 
     top_movers = sorted(product_cards, key=lambda x: abs(x["change_pct"]), reverse=True)[:5]
     restock_list = sorted(
@@ -743,6 +918,7 @@ def get_kirana_predictions(
         "restock_recommendations": restock_list,
         "low_demand_products": low_demand,
         "all_products": sorted(product_cards, key=lambda x: x["expected_demand"], reverse=True),
+        "forecast_quality": forecast_quality,
     }
 
 
@@ -1191,7 +1367,7 @@ def get_kirana_order_detail(database: Database, shop_id: int, transaction_id: st
     with database.connection() as connection:
         view = transaction_view(database, connection, transaction_id, actor)
         shop_names = {
-            int(r["shop_id"]): r["name"]
+            int(r["shop_id"]): r["name"].replace("[DEMO DATA] ", "")
             for r in database.execute(connection, "SELECT shop_id, name FROM shops").fetchall()
         }
         prod_names = {
@@ -1200,11 +1376,24 @@ def get_kirana_order_detail(database: Database, shop_id: int, transaction_id: st
                 connection, "SELECT canonical_product_id, standard_name FROM canonical_products"
             ).fetchall()
         }
+        line_fin = database.execute(
+            connection,
+            "SELECT SUM(product_paise) AS product_paise, SUM(freight_paise) AS freight_paise, SUM(platform_paise) AS platform_paise "
+            "FROM execution_lines WHERE transaction_id = ? AND voided = 0",
+            (transaction_id,),
+        ).fetchone()
+        ver_row = database.execute(
+            connection,
+            "SELECT snapshot FROM execution_versions WHERE transaction_id = ? AND version = ?",
+            (transaction_id, view.version),
+        ).fetchone()
+    terms = json.loads(ver_row["snapshot"]) if ver_row and ver_row["snapshot"] else {}
     events = audit_history(database, transaction_id, actor)
     event_labels = {
         "proposal_created": "Order request created",
         "shop_approved": "Shop approved request",
         "proposal_rejected": "Request declined",
+        "proposal_cancelled": "Order cancelled",
         "stock_reserved": "Stock set aside for order",
         "suppliers_confirmed_locally": "Supplier confirmed order",
         "approved_route_scheduled": "Delivery scheduled",
@@ -1216,10 +1405,36 @@ def get_kirana_order_detail(database: Database, shop_id: int, transaction_id: st
         "reservation_or_approval_expired": "Approval window expired",
     }
     created_epoch = events[0].occurred_epoch if events else int(time())
+    first_line = view.lines[0] if view.lines else None
+    oblig_total = sum((line.obligations_paise or 0) for line in view.lines)
+    paid_total = sum((line.amount_paid_paise or 0) for line in view.lines)
+    outst_total = sum((line.outstanding_paise or 0) for line in view.lines)
+    prod_p = int(line_fin["product_paise"] or 0) if line_fin else 0
+    fr_p = int(line_fin["freight_paise"] or 0) if line_fin else 0
+    pl_p = int(line_fin["platform_paise"] or 0) if line_fin else 0
+    if oblig_total == 0 and (prod_p + fr_p + pl_p) > 0:
+        oblig_total = prod_p + fr_p + pl_p
+        outst_total = max(0, oblig_total - paid_total)
     return {
         "transaction_id": view.transaction_id,
         "state": view.state,
+        "version": view.version,
         "created_at": datetime.fromtimestamp(created_epoch, IST).strftime("%d %b %Y, %I:%M %p"),
+        "parties": {
+            "seller_shop_name": shop_names.get(first_line.source_shop_id, "Local Wholesale Supplier") if (first_line and first_line.source_shop_id) else "Local Wholesale Supplier",
+            "buyer_shop_name": shop_names.get(first_line.destination_shop_id, f"Shop #{first_line.destination_shop_id}") if first_line else f"Shop #{shop_id}",
+        },
+        "pricing_breakdown": {
+            "product_paise": int(line_fin["product_paise"] or 0) if line_fin else 0,
+            "freight_paise": int(line_fin["freight_paise"] or 0) if line_fin else 0,
+            "platform_paise": int(line_fin["platform_paise"] or 0) if line_fin else 0,
+            "obligations_paise": oblig_total,
+            "amount_paid_paise": paid_total,
+            "outstanding_paise": outst_total,
+        },
+        "delivery_preference": terms.get("delivery_preference", "standard"),
+        "notes": terms.get("notes") or terms.get("payment_terms") or "",
+        "can_cancel": view.state in ("awaiting_approval", "reserved", "scheduled"),
         "lines": [
             {
                 "line_id": line.line_id,
@@ -1239,6 +1454,8 @@ def get_kirana_order_detail(database: Database, shop_id: int, transaction_id: st
         "history": [
             {
                 "label": event_labels.get(ev.event_type, ev.event_type.replace("_", " ").title()),
+                "actor": ev.actor,
+                "note": (ev.detail or {}).get("note") if isinstance(ev.detail, dict) else None,
                 "occurred_at": datetime.fromtimestamp(ev.occurred_epoch, IST).strftime("%d %b %Y, %I:%M %p"),
             }
             for ev in events
@@ -1362,9 +1579,77 @@ def get_kirana_finances(
             "GROUP BY h.sale_date ORDER BY h.sale_date",
             (shop_id, period_start.isoformat(), period_end.isoformat()),
         ).fetchall()
+        po_tx_rows = database.execute(
+            connection,
+            "SELECT ip.purchase_id, ip.order_number, ip.ordered_at, ip.quantity_ordered, ip.unit_cost, "
+            "ip.delivery_charge, COALESCE(ip.lifecycle_status, ip.status) AS eff_status, "
+            "ip.supplier_name, cp.standard_name AS product_name "
+            "FROM incoming_purchases ip JOIN shop_products sp USING (shop_product_id) "
+            "JOIN canonical_products cp USING (canonical_product_id) "
+            "WHERE ip.shop_id = ? AND substr(ip.ordered_at, 1, 10) BETWEEN ? AND ? "
+            "ORDER BY ip.purchase_id DESC LIMIT 40",
+            (shop_id, period_start.isoformat(), period_end.isoformat()),
+        ).fetchall()
+        xfer_rows = database.execute(
+            connection,
+            "SELECT t.transaction_id, t.state, t.created_epoch, l.source_shop_id, l.destination_shop_id, "
+            "l.product_paise, l.freight_paise, l.platform_paise, cp.standard_name AS product_name "
+            "FROM execution_transactions t JOIN execution_lines l USING (transaction_id) "
+            "JOIN execution_participants p USING (transaction_id) "
+            "JOIN canonical_products cp ON cp.canonical_product_id = l.canonical_product_id "
+            "WHERE p.shop_id = ? AND l.voided = 0 ORDER BY t.created_epoch DESC LIMIT 40",
+            (shop_id,),
+        ).fetchall()
 
     estimated_cogs = sum(int(r["cogs_paise"]) for r in sales_rows)
     estimated_gross_profit = (retail_sales - estimated_cogs) if retail_sales > 0 else None
+    operating_expenses = delivery_expenses + platform_fees
+    estimated_net_profit = (estimated_gross_profit - operating_expenses) if estimated_gross_profit is not None else None
+    net_cash_flow = money_in_total - money_out_total
+
+    ledger_transactions = []
+    for r in reversed(sales_rows[-20:]):
+        rev = int(r["revenue_paise"])
+        if rev > 0:
+            ledger_transactions.append({
+                "transaction_id": f"SALE-{r['sale_date']}",
+                "date": str(r["sale_date"]),
+                "description": "Daily Counter & Digital Retail Sales",
+                "category": "Retail Sales",
+                "payment_method": "Cash / UPI",
+                "amount_paise": rev,
+                "direction": "in",
+                "status": "Received",
+            })
+    for pr in po_tx_rows:
+        amt = paise(Decimal(str(pr["quantity_ordered"])) * Decimal(str(pr["unit_cost"] or 0)) + Decimal(str(pr["delivery_charge"] or 0)))
+        ledger_transactions.append({
+            "transaction_id": pr["order_number"] or f"PO-{pr['purchase_id']}",
+            "date": str(pr["ordered_at"])[:10],
+            "description": f"{pr['product_name']} from {pr['supplier_name'] or 'Supplier'}",
+            "category": "Stock Purchase",
+            "payment_method": "Supplier Invoice",
+            "amount_paise": amt,
+            "direction": "out",
+            "status": str(pr["eff_status"]).replace("_", " ").title(),
+        })
+    for xr in xfer_rows:
+        dt_str = datetime.fromtimestamp(int(xr["created_epoch"]), timezone.utc).date().isoformat()
+        if dt_str < period_start.isoformat() or dt_str > period_end.isoformat():
+            continue
+        is_seller = int(xr["source_shop_id"] or 0) == shop_id
+        tot = int(xr["product_paise"]) + int(xr["freight_paise"]) + int(xr["platform_paise"])
+        ledger_transactions.append({
+            "transaction_id": f"XFER-{xr['transaction_id'][:8].upper()}",
+            "date": dt_str,
+            "description": f"{'Surplus Supplied' if is_seller else 'Stock Purchased'} · {xr['product_name']}",
+            "category": "Shop Transfer",
+            "payment_method": "Inter-Shop Settlement",
+            "amount_paise": tot,
+            "direction": "in" if is_seller else "out",
+            "status": str(xr["state"]).replace("_", " ").title(),
+        })
+    ledger_transactions.sort(key=lambda t: t["date"], reverse=True)
 
     daily_trend = [
         {
@@ -1434,10 +1719,14 @@ def get_kirana_finances(
             "total_sales_paise": retail_sales,
             "total_purchase_cost_paise": estimated_cogs,
             "estimated_gross_profit_paise": estimated_gross_profit,
+            "operating_expenses_paise": operating_expenses,
+            "estimated_net_profit_paise": estimated_net_profit,
+            "net_cash_flow_paise": net_cash_flow,
             "refunds_paise": refunds,
-            "expenses_paise": delivery_expenses + platform_fees,
-            "profit_note": "Estimated gross profit equals recorded sales minus catalog purchase cost of sold items.",
+            "expenses_paise": operating_expenses,
+            "profit_note": "Gross Profit = Sales Revenue - COGS. Net Profit = Gross Profit - Delivery & Platform Expenses. Cash Flow = Money In - Money Out.",
         },
+        "transactions": ledger_transactions,
         "charts": {
             "income_vs_expenses": income_vs_expenses,
             "daily_sales_and_profit": daily_trend,
@@ -1445,6 +1734,220 @@ def get_kirana_finances(
                 {"label": "Stock Purchases", "amount_paise": stock_purchases},
                 {"label": "Peer Transfers", "amount_paise": peer_purchases},
                 {"label": "Delivery & Platform", "amount_paise": delivery_expenses + platform_fees},
+            ],
+        },
+    }
+
+
+def get_kirana_analytics(
+    database: Database,
+    shop_id: int,
+    *,
+    days: int = 30,
+    start_date: date | None = None,
+    end_date: date | None = None,
+) -> dict:
+    """Compute real DB-backed 8-domain analytics workspace for the authenticated shop."""
+    today = datetime.now(timezone.utc).date()
+    period_end = end_date or today
+    period_start = start_date or (period_end - timedelta(days=max(1, days) - 1))
+    span_days = max(1, (period_end - period_start).days + 1)
+
+    inv = get_kirana_inventory(database, shop_id)
+    preds = get_kirana_predictions(database, shop_id, horizon_days=14, grain="day")
+    fin_range = "7d" if span_days <= 7 else ("30d" if span_days <= 30 else "custom")
+    fin = get_kirana_finances(database, shop_id, range_key=fin_range, start_date=period_start, end_date=period_end)
+
+    products = inv["products"]
+    with database.connection() as connection:
+        prod_sales = database.execute(
+            connection,
+            "SELECT sp.shop_product_id, cp.standard_name AS product_name, sp.unit, "
+            "sp.selling_price, sp.procurement_cost, "
+            "COALESCE(SUM(h.quantity_sold), 0) AS qty_sold, "
+            "COALESCE(SUM(CAST(ROUND(h.sales_amount * 100) AS BIGINT)), 0) AS rev_paise "
+            "FROM shop_products sp "
+            "JOIN canonical_products cp USING (canonical_product_id) "
+            "LEFT JOIN historical_sales h ON h.shop_product_id = sp.shop_product_id "
+            "  AND h.sale_date BETWEEN ? AND ? "
+            "WHERE sp.shop_id = ? "
+            "GROUP BY sp.shop_product_id, cp.standard_name, sp.unit, sp.selling_price, sp.procurement_cost",
+            (period_start.isoformat(), period_end.isoformat(), shop_id),
+        ).fetchall()
+        suppliers = database.execute(
+            connection,
+            "SELECT supplier_id, name, lead_time_days FROM shop_suppliers WHERE shop_id = ?",
+            (shop_id,),
+        ).fetchall()
+        po_rows = database.execute(
+            connection,
+            "SELECT purchase_id, COALESCE(lifecycle_status, status) AS eff_status, supplier_name, "
+            "quantity_ordered, unit_cost, delivery_charge FROM incoming_purchases WHERE shop_id = ?",
+            (shop_id,),
+        ).fetchall()
+        route_rows = database.execute(
+            connection,
+            "SELECT total_distance_km, estimated_cost_inr, capacity_utilization_pct, deliveries_count, status "
+            "FROM shop_route_plans WHERE shop_id = ? ORDER BY created_at DESC LIMIT 30",
+            (shop_id,),
+        ).fetchall()
+        xfer_rows = database.execute(
+            connection,
+            "SELECT t.transaction_id, t.state, l.quantity_ticks, l.product_paise, l.freight_paise "
+            "FROM execution_transactions t JOIN execution_lines l USING (transaction_id) "
+            "JOIN execution_participants p USING (transaction_id) "
+            "WHERE p.shop_id = ? AND l.voided = 0",
+            (shop_id,),
+        ).fetchall()
+
+    # 1. Inventory & Expiry Analytics
+    stock_val_paise = int(inv["total_stock_value_paise"])
+    excess_val_paise = sum(
+        paise(Decimal(str(p["extra_stock_to_share"])) * Decimal(str(p["purchase_price"] or 0)))
+        for p in products
+    )
+    near_exp_items = [p for p in products if p["near_expiry_qty"] > 0]
+    expiry_exposure_paise = sum(
+        paise(Decimal(str(p["near_expiry_qty"])) * Decimal(str(p["purchase_price"] or 0)))
+        for p in near_exp_items
+    )
+    wasted_units = round(sum(float(p["wasted_stock"] or 0) for p in products), 2)
+    wasted_val_paise = sum(
+        paise(Decimal(str(p["wasted_stock"] or 0)) * Decimal(str(p["purchase_price"] or 0)))
+        for p in products
+    )
+
+    cogs_paise = int(fin["performance"]["total_purchase_cost_paise"])
+    turnover = round(cogs_paise / stock_val_paise, 2) if stock_val_paise > 0 else 0.0
+    total_avail_units = sum(float(p["stock_available"] or 0) for p in products)
+    total_period_sold = sum(float(r["qty_sold"] or 0) for r in prod_sales)
+    avg_daily_units = total_period_sold / span_days
+    days_remaining = round(total_avail_units / avg_daily_units, 1) if avg_daily_units > 0.05 else None
+    slow_moving_count = sum(1 for r in prod_sales if float(r["qty_sold"] or 0) <= max(1.0, span_days * 0.1))
+
+    # 2. Product Performance
+    perf_list = []
+    for r in prod_sales:
+        qty = float(r["qty_sold"] or 0)
+        rev_p = int(r["rev_paise"] or 0)
+        cogs_p = paise(Decimal(str(qty)) * Decimal(str(r["procurement_cost"] or 0)))
+        gp_p = rev_p - cogs_p
+        margin_pct = round(gp_p / rev_p * 100.0, 1) if rev_p > 0 else None
+        perf_list.append({
+            "shop_product_id": int(r["shop_product_id"]),
+            "product_name": r["product_name"],
+            "unit": r["unit"],
+            "quantity_sold": round(qty, 2),
+            "revenue_paise": rev_p,
+            "gross_profit_paise": gp_p,
+            "margin_pct": margin_pct,
+        })
+    top_products = sorted(perf_list, key=lambda x: x["revenue_paise"], reverse=True)[:5]
+    lowest_products = sorted(perf_list, key=lambda x: (x["quantity_sold"], x["revenue_paise"]))[:5]
+
+    # 3. Demand & Forecast Accuracy
+    fq = preds.get("forecast_quality") or {}
+    expected_14d = round(sum(float(p["expected_demand"]) for p in preds.get("all_products", [])), 1)
+    stockout_risk_count = sum(1 for p in products if float(p["expected_shortage"] or 0) > 0)
+
+    # 4. Supplier Analytics
+    po_by_sup = defaultdict(lambda: {"orders": 0, "received": 0, "spend_paise": 0})
+    for po in po_rows:
+        sn = po["supplier_name"] or "Local Wholesale Distributor"
+        po_by_sup[sn]["orders"] += 1
+        if str(po["eff_status"]).lower() == "received":
+            po_by_sup[sn]["received"] += 1
+        po_by_sup[sn]["spend_paise"] += paise(
+            Decimal(str(po["quantity_ordered"])) * Decimal(str(po["unit_cost"] or 0))
+            + Decimal(str(po["delivery_charge"] or 0))
+        )
+    avg_lead = round(sum(int(s["lead_time_days"]) for s in suppliers) / len(suppliers), 1) if suppliers else 2.0
+
+    # 5. Transfer Analytics & 6. Logistics Analytics
+    completed_xfers = [x for x in xfer_rows if x["state"] in ("delivered", "completed")]
+    active_xfers = [x for x in xfer_rows if x["state"] in ("awaiting_approval", "reserved", "scheduled", "dispatched", "partially_delivered")]
+    xfer_val_paise = sum(int(x["product_paise"]) for x in completed_xfers)
+    xfer_freight_paise = sum(int(x["freight_paise"]) for x in completed_xfers)
+    avg_xfer_qty = (
+        round(sum(int(x["quantity_ticks"]) / 1000.0 for x in xfer_rows) / len(xfer_rows), 1)
+        if xfer_rows
+        else 0.0
+    )
+
+    total_dist = round(sum(float(r["total_distance_km"] or 0) for r in route_rows), 2)
+    total_route_cost = round(sum(float(r["estimated_cost_inr"] or 0) for r in route_rows), 2)
+    total_route_deliv = sum(int(r["deliveries_count"] or 0) for r in route_rows)
+    avg_util = (
+        round(sum(float(r["capacity_utilization_pct"] or 0) for r in route_rows) / len(route_rows), 1)
+        if route_rows
+        else 0.0
+    )
+    cost_per_deliv = round(total_route_cost / total_route_deliv, 2) if total_route_deliv > 0 else None
+
+    rev_total = int(fin["performance"]["total_sales_paise"])
+    gp_total = fin["performance"]["estimated_gross_profit_paise"]
+    gross_margin_pct = round((gp_total / rev_total) * 100.0, 1) if gp_total is not None and rev_total > 0 else None
+
+    return {
+        "shop_id": shop_id,
+        "period": {"start_date": period_start.isoformat(), "end_date": period_end.isoformat(), "days": span_days},
+        "inventory": {
+            "total_products": len(products),
+            "stock_value_paise": stock_val_paise,
+            "inventory_turnover": turnover,
+            "days_of_inventory_remaining": days_remaining,
+            "slow_moving_count": slow_moving_count,
+            "excess_inventory_value_paise": excess_val_paise,
+            "expiry_exposure_value_paise": expiry_exposure_paise,
+        },
+        "products": {
+            "top_selling": top_products,
+            "lowest_selling": lowest_products,
+        },
+        "demand": {
+            "expected_demand_14d_units": expected_14d,
+            "stockout_risk_count": stockout_risk_count,
+            "forecast_accuracy": fq,
+        },
+        "suppliers": {
+            "registered_count": len(suppliers),
+            "avg_lead_time_days": avg_lead,
+            "total_purchase_orders": len(po_rows),
+            "breakdown": [{"supplier_name": k, **v} for k, v in po_by_sup.items()],
+        },
+        "transfers": {
+            "total_transfers": len(xfer_rows),
+            "successful_transfers": len(completed_xfers),
+            "active_transfers": len(active_xfers),
+            "completed_transfer_value_paise": xfer_val_paise,
+            "completed_freight_paise": xfer_freight_paise,
+            "avg_transfer_quantity": avg_xfer_qty,
+        },
+        "logistics": {
+            "route_plans_count": len(route_rows),
+            "total_distance_km": total_dist,
+            "avg_vehicle_utilization_pct": avg_util,
+            "cost_per_delivery_inr": cost_per_deliv,
+            "dispatched_or_confirmed_plans": sum(1 for r in route_rows if r["status"] in ("confirmed", "dispatched")),
+        },
+        "financial": {
+            **fin["performance"],
+            "gross_margin_pct": gross_margin_pct,
+        },
+        "expiry_and_wastage": {
+            "near_expiry_count": len(near_exp_items),
+            "expiry_exposure_value_paise": expiry_exposure_paise,
+            "wasted_units": wasted_units,
+            "wasted_value_paise": wasted_val_paise,
+            "items": [
+                {
+                    "product_name": p["product_name"],
+                    "near_expiry_qty": p["near_expiry_qty"],
+                    "earliest_expiry_date": p["earliest_expiry_date"],
+                    "wasted_stock": p["wasted_stock"],
+                    "unit": p["unit"],
+                }
+                for p in near_exp_items[:8]
             ],
         },
     }
