@@ -41,7 +41,7 @@ async function evaluate(expression) {
 try {
   const port = await until(async () => {
     try { return (await readFile(join(profile, "DevToolsActivePort"), "utf8")).split(/\r?\n/)[0]; }
-    catch (error) { if (error.code !== "ENOENT") throw error; }
+    catch (error) { if (error.code !== "ENOENT" && error.code !== "EBUSY") throw error; }
   }, "Chrome debugging port");
   const pages = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
   socket = new WebSocket(pages.find(page => page.type === "page").webSocketDebuggerUrl);
@@ -78,8 +78,8 @@ try {
     console.log("Verified " + scenario + " interactions, Chart.js, authenticated exports and mobile layout in Chrome.");
   } else {
   await cdp("Page.navigate", { url: `${base}/dashboard/map` });
-  await until(() => evaluate('!!document.querySelector("#geo-map.leaflet-container")'), "Leaflet initialization");
-  assert.ok(await evaluate('typeof L.heatLayer === "function" && typeof L.markerClusterGroup === "function"'));
+  await until(() => evaluate('!!document.querySelector("#geo-map .maplibregl-canvas")'), "MapLibre initialization");
+  assert.ok(await evaluate('typeof globalThis.maplibregl?.Map === "function"'));
   await evaluate(`(() => {
     const scope = document.querySelector('#geo-scope');
     scope.value = 'admin'; scope.dispatchEvent(new Event('change'));
@@ -104,8 +104,8 @@ try {
     document.querySelector('#geo-layers [value=heat]').click();
   })()`);
   await until(() => evaluate(`document.querySelector('#geo-rows').innerText.includes('Shortage Market') && !document.querySelector('#geo-rows').innerText.includes('literal')`), "debounced business filter");
-  await evaluate(`document.querySelector('#geo-map .leaflet-marker-icon[title*="Shortage Market"]').click()`);
-  assert.ok(await evaluate(`document.querySelector('.leaflet-popup').innerText.includes('Shortage Market')`));
+  await evaluate(`document.querySelector('#geo-map .geo-mark[title*="Shortage Market"]').click()`);
+  assert.ok(await evaluate(`document.querySelector('.maplibregl-popup').innerText.includes('Shortage Market')`));
   const planning = await readFile(planningFile, "utf8");
   await evaluate(`(() => {
     document.querySelector('#geo-preview-panel').open = true;
@@ -114,7 +114,7 @@ try {
   })()`);
   await until(() => evaluate('document.querySelector("#geo-status").innerText.includes("Planning preview")'), "computed optimization preview");
   assert.ok(await evaluate(`['candidate', 'allocation', 'procurement', 'vehicle route'].every(kind => document.querySelector('#geo-rows').innerText.includes(kind))`));
-  assert.ok(await evaluate(`document.querySelectorAll('#geo-map path[stroke-dasharray]').length > 0`));
+  assert.ok(await evaluate(`window.__geoMapMeta?.lineCount > 0`));
   const screenshot = await cdp("Page.captureScreenshot", { format: "png" });
   await writeFile(process.env.STOCKMESH_GEO_BROWSER_SCREENSHOT || join(scratch, "network-map.png"), Buffer.from(screenshot.data, "base64"));
   await cdp("Emulation.setDeviceMetricsOverride", { width: 420, height: 900, deviceScaleFactor: 1, mobile: false });
@@ -123,7 +123,7 @@ try {
   await until(() => evaluate(`location.pathname === '/dashboard' && !!document.querySelector('a[href="/dashboard/map"]')`), "inventory dashboard and return link");
   assert.deepEqual(exceptions, []);
   assert.deepEqual(failed, []);
-  assert.ok(requests.every(url => url.startsWith(base) || url.startsWith("data:") || url === "about:blank"));
+  assert.ok(requests.every(url => url.startsWith(base) || url.startsWith("blob:" + base) || url.startsWith("data:") || url === "about:blank"));
   console.log("Verified map, heat layer, filters, optimization preview, safe text rendering and mobile layout in Chrome.");
   }
 } finally {

@@ -3,10 +3,11 @@ import json
 
 import uvicorn
 
-from stockmesh.db.database import Database
+from stockmesh.db.database import Database, PROJECT_ROOT
 from stockmesh.db.migrate import migrate
 from stockmesh.db.seed import seed_demo_data
 from stockmesh.db.seed_fresh_demo import seed_fresh_demo_data
+from stockmesh.demo_full import setup_complete_demo
 from stockmesh.forecasting.data import load_training_data
 from stockmesh.forecasting.evaluation import train_and_evaluate
 from stockmesh.services.analysis import analyze_shop_inventory
@@ -25,6 +26,12 @@ def main(argv: list[str] | None = None) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("migrate", help="Apply database migrations")
     commands.add_parser("seed", help="Load the labelled synthetic demo dataset")
+    demo_setup = commands.add_parser(
+        "demo-setup",
+        help="Initialize complete connected demo data, trained models, forecasts, and execution scenarios",
+    )
+    demo_setup.add_argument("--seed", type=int, default=20261211)
+    demo_setup.add_argument("--reset", action="store_true", help="Replace existing synthetic demo data")
     fresh_demo = commands.add_parser(
         "seed-fresh-demo",
         help="Add the separate recent synthetic dataset without replacing existing data",
@@ -46,6 +53,14 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.command == "serve":
+        env_file = PROJECT_ROOT / ".env"
+        if env_file.is_file():
+            try:
+                from dotenv import load_dotenv
+
+                load_dotenv(env_file, override=False)
+            except ImportError:
+                pass
         uvicorn.run(
             "stockmesh.api.app:app",
             host=args.host,
@@ -59,6 +74,8 @@ def main(argv: list[str] | None = None) -> int:
         _print_json({"applied_migrations": migrate(database)})
     elif args.command == "seed":
         _print_json(seed_demo_data(database))
+    elif args.command == "demo-setup":
+        _print_json(setup_complete_demo(database, seed=args.seed, reset=args.reset))
     elif args.command == "seed-fresh-demo":
         _print_json(seed_fresh_demo_data(database, args.dataset_dir))
     elif args.command == "analyze":

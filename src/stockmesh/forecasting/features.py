@@ -156,8 +156,10 @@ def build_feature_frame(
         group["shop_product_id"] = shop_product_id
         group["shop_id"] = group["shop_id"].ffill().bfill()
         group["canonical_product_id"] = group["canonical_product_id"].ffill().bfill()
+        group["quantity_sold"] = group["quantity_sold"].fillna(0.0)
         group["is_local_event"] = group["is_local_event"].fillna(False)
-        group["recorded_unmet"] = group["recorded_unmet"].fillna(0)
+        group["recorded_unmet"] = group["recorded_unmet"].fillna(0.0)
+        group["demand_target"] = group["quantity_sold"] + group["recorded_unmet"]
         group["shop_size_factor"] = group["shop_size_factor"].ffill().bfill()
         group["category_code"] = group["category_code"].ffill().bfill()
         prior_demand = group["demand_target"].shift(1)

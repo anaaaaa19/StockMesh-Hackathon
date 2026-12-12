@@ -43,7 +43,7 @@ def classify_age(history, as_of, filters):
     return "slow", days
 
 
-def inventory_report(products, activity, custody, filters, today, period):
+def inventory_report(products, activity, custody, filters, today, period, lots=()):
     histories, movements, incoming = activity
     quantities = defaultdict(lambda: defaultdict(list))
     records = []
@@ -135,6 +135,40 @@ def inventory_report(products, activity, custody, filters, today, period):
         quantities["held"][key].append(number(row["held_ticks"]) / 1000)
         quantities["execution_reserved"][key].append(number(row["reserved_ticks"]) / 1000)
     count = len(products)
+    lot_products = {row["shop_product_id"] for row in lots}
+    expiring_qty = ZERO
+    aged_weighted = ZERO
+    aged_total_qty = ZERO
+    for lot in lots:
+        qty = number(lot["remaining_quantity"])
+        if qty <= 0:
+            continue
+        if lot["expiry_date"] is not None:
+            days_left = (as_date(lot["expiry_date"]) - today).days
+            if days_left <= 14:
+                expiring_qty += qty
+        received_day = as_date(str(lot["received_at"])[:10])
+        age_days = max(0, (today - received_day).days)
+        aged_weighted += qty * age_days
+        aged_total_qty += qty
+    expiry_metric = (
+        metric("expiry_stock", "Expiry-sensitive inventory", expiring_qty, "quantity", "current", "inventory_lots",
+               "On-hand lot balances expiring within 14 days (including expired lots).",
+               observed=len(lot_products), eligible=count, observation="lot-tracked shop products",
+               partial=len(lot_products) < count)
+        if lots else
+        metric("expiry_stock", "Expiry-sensitive inventory", None, "quantity", "current", STOCK,
+               "Requires dated lots for on-hand inventory.", reason="Inventory has no reliable dated lot balances")
+    )
+    batch_age_metric = (
+        metric("batch_age", "Physical stock age", ratio(aged_weighted, aged_total_qty), "days", "current", "inventory_lots",
+               "Quantity-weighted days since lot receipt across active dated lots.",
+               observed=len(lot_products), eligible=count, observation="lot-tracked shop products",
+               partial=len(lot_products) < count)
+        if lots and aged_total_qty > 0 else
+        metric("batch_age", "Physical stock age", None, "days", "current", MOVEMENTS,
+               "Requires receipt-to-current-stock attribution.", reason="Sale inactivity is available; physical lot age is unavailable")
+    )
     metrics = [
         metric("valuation", "Current inventory valuation", values if valued else None, "paise", "estimated", (STOCK, "shop_products"),
                "On-hand × current catalogue procurement price, rounded to paise per product. Replacement-cost proxy.",
@@ -154,10 +188,8 @@ def inventory_report(products, activity, custody, filters, today, period):
         metric("fresh_coverage", "Fresh reconciled forecast coverage", ratio(fresh_count, count), "ratio", "current",
                SNAPSHOT, "Fresh snapshots at the selected horizon matching current inventory and movement version.",
                observed=fresh_count, eligible=count, observation="shop products"),
-        metric("expiry_stock", "Expiry-sensitive inventory", None, "quantity", "current", STOCK,
-               "Requires dated lots for on-hand inventory.", reason="Inventory has no reliable dated lot balances"),
-        metric("batch_age", "Physical stock age", None, "days", "current", MOVEMENTS,
-               "Requires receipt-to-current-stock attribution.", reason="Sale inactivity is available; physical lot age is unavailable"),
+        expiry_metric,
+        batch_age_metric,
     ]
     for key, label, basis, source in (
         ("on_hand", "On-hand quantity", "current", STOCK), ("available", "Available stock", "current", STOCK),

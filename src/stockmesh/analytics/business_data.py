@@ -124,10 +124,20 @@ class Reader:
         start = self.period.start - timedelta(days=self.filters.horizon)
         return self.rows(
             "SELECT f.shop_product_id, f.as_of_date, f.generated_at, f.forecast_id, f.predicted_demand, "
+            "f.forecast_method, f.forecast_status, f.model_version, "
             "f.contains_synthetic_data, f.data_freshness FROM forecasts f JOIN shop_products p USING (shop_product_id) "
             f"JOIN canonical_products c USING (canonical_product_id) WHERE {terms} "
             "AND f.horizon_days = ? AND f.as_of_date BETWEEN ? AND ?",
             [*params, self.filters.horizon, start.isoformat(), self.period.end.isoformat()],
+        )
+
+    def lots(self):
+        terms, params = self.product_scope()
+        return self.rows(
+            "SELECT l.shop_product_id, l.remaining_quantity, l.received_at, l.expiry_date, l.unit_cost "
+            "FROM inventory_lots l JOIN shop_products p USING (shop_product_id) "
+            f"JOIN canonical_products c USING (canonical_product_id) WHERE {terms} AND l.remaining_quantity > 0",
+            params,
         )
 
     def inventory_activity(self):

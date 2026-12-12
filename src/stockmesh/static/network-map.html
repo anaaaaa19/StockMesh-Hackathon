@@ -5,19 +5,15 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Network map · StockMesh</title>
   <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="/geo-assets/leaflet/leaflet.css">
-  <link rel="stylesheet" href="/geo-assets/leaflet/MarkerCluster.css">
-  <link rel="stylesheet" href="/geo-assets/leaflet/MarkerCluster.Default.css">
+  <link rel="stylesheet" href="/geo-assets/maplibre/maplibre-gl.css">
   <link rel="stylesheet" href="/geo-assets/network-map.css">
-  <script src="/geo-assets/leaflet/leaflet.js" defer></script>
-  <script src="/geo-assets/leaflet/leaflet-heat.js" defer></script>
-  <script src="/geo-assets/leaflet/leaflet.markercluster.js" defer></script>
+  <script src="/geo-assets/maplibre/maplibre-gl.js" defer></script>
   <script type="module" src="/geo-assets/network-map.js"></script>
 </head>
 <body>
   <header>
     <div><h1>StockMesh network map</h1><p>Participating businesses, inventory forecasts and planned movements.</p></div>
-    <nav aria-label="Dashboard navigation"><a href="/dashboard">Inventory dashboard</a> · <a href="/dashboard/analytics">Business analytics</a> · <a href="/docs">API documentation</a></nav>
+    <nav aria-label="Dashboard navigation"><a href="/dashboard">Inventory dashboard</a> · <a href="/dashboard/analytics">Business analytics</a> · <a href="/dashboard/simulation">Digital twin</a> · <a href="/docs">API documentation</a></nav>
   </header>
   <form id="geo-connect" class="panel" aria-label="Map access">
     <label>Access<select id="geo-scope"><option value="shop">Shop</option><option value="admin">Administrator</option></select></label>

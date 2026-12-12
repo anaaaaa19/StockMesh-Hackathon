@@ -41,7 +41,7 @@ def _collect(reader, now, *, actions, section):
     unmet = reader.unmet() if actions or "demand" in requested else []
     if "inventory" in requested:
         result["inventory"] = inventory_report(products, reader.inventory_activity(), current_custody(reader),
-                                               filters, now.date(), period)
+                                               filters, now.date(), period, lots=reader.lots())
     if "demand" in requested:
         history = reader.forecast_history()
         windows = forecast_windows(history, period, filters.horizon, now.date())

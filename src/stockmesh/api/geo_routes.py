@@ -63,8 +63,21 @@ def geo_router(database, admin_access, shop_access):
             and not (parsed.username or parsed.password or parsed.query or parsed.fragment)
             and ((parsed.scheme == "https" and parsed.hostname) or (url.startswith("/") and not url.startswith("//")))
         )
-        return {"tile_url": url if enabled else None, "attribution": attribution if enabled else None,
-                "osm_community_tiles": enabled and parsed.hostname == "tile.openstreetmap.org"}
+        style_url = os.getenv("STOCKMESH_MAP_STYLE_URL", "").strip()
+        style_parsed = urlsplit(style_url)
+        style_enabled = bool(
+            style_url
+            and not (style_parsed.username or style_parsed.password or style_parsed.fragment)
+            and ((style_parsed.scheme == "https" and style_parsed.hostname) or (style_url.startswith("/") and not style_url.startswith("//")))
+        )
+        return {
+            "engine": "maplibre-gl",
+            "mode": "external-style" if style_enabled else ("raster-tiles" if enabled else "local-vector"),
+            "style_url": style_url if style_enabled else None,
+            "tile_url": url if enabled else None,
+            "attribution": attribution if (enabled or style_enabled) else "StockMesh Local Vector Basemap",
+            "osm_community_tiles": enabled and parsed.hostname == "tile.openstreetmap.org",
+        }
 
     @router.get(admin + "/status", dependencies=protected)
     def status(db: Db):

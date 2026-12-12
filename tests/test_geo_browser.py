@@ -16,7 +16,7 @@ from test_geo import ADMIN, refreshed
 from test_optimization_integration import seeded_network
 
 
-def test_leaflet_map_against_synthetic_backend(refreshed, tmp_path, monkeypatch):
+def test_maplibre_map_against_synthetic_backend(refreshed, tmp_path, monkeypatch):
     chrome = os.getenv("STOCKMESH_GEO_TEST_CHROME")
     if not chrome:
         pytest.skip("Set STOCKMESH_GEO_TEST_CHROME to a Chrome or Chromium executable")

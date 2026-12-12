@@ -436,11 +436,25 @@ def evaluate_forecasters(
     test["validation_horizon_dates"] = validation["test_horizon_dates"]
     test["validation_training_rows"] = validation["training_rows"]
     test["validation_metrics"] = validation["metrics"]
+    test["validation_per_shop"] = validation["per_shop"].get(str(selection_horizon), {})
+    test["validation_per_product"] = validation["per_product"].get(str(selection_horizon), {})
     test["selection_horizon_days"] = selection_horizon
     test["selected_method"] = selected_method
     test["test_fraction"] = test_fraction
     test["validation_fraction"] = validation_fraction
     return test
+
+
+def _select_by_group(per_group_metrics: dict, default_method: str, *, min_count: int = 3) -> dict[str, str]:
+    groups = {}
+    for method, entries in (per_group_metrics or {}).items():
+        for group_id, metrics in entries.items():
+            if metrics.get("count", 0) >= min_count and metrics.get("mae") is not None:
+                groups.setdefault(str(group_id), {})[method] = metrics["mae"]
+    selected = {}
+    for group_id, scores in groups.items():
+        selected[group_id] = min(scores, key=lambda method: scores[method]) if scores else default_method
+    return selected
 
 
 def train_and_evaluate(
@@ -464,26 +478,36 @@ def train_and_evaluate(
     output_path.mkdir(parents=True, exist_ok=True)
     selected = report["selected_method"]
     model_filename = None
+    model_files = {}
 
-    if selected in {"random_forest", "xgboost"}:
-        features = build_feature_frame(
-            sales, unmet_demand, shops=shops, products=products
-        )
-        model = report["estimators"][selected]
-        model.fit(
-            features[FEATURE_COLUMNS].astype(float).to_numpy(),
-            features["target"].astype(float).to_numpy(),
-        )
-        if selected == "xgboost":
-            model_filename = f"{selected}.json"
-            model.save_model(output_path / model_filename)
-        else:
-            import joblib
+    features = build_feature_frame(
+        sales, unmet_demand, shops=shops, products=products
+    )
+    if not features.empty:
+        x_all = features[FEATURE_COLUMNS].astype(float).to_numpy()
+        y_all = features["target"].astype(float).to_numpy()
+        for name, estimator in report["estimators"].items():
+            estimator.fit(x_all, y_all)
+            if name == "xgboost":
+                filename = f"{name}.json"
+                estimator.save_model(output_path / filename)
+            elif name == "random_forest":
+                import joblib
 
-            model_filename = f"{selected}.joblib"
-            joblib.dump(model, output_path / model_filename)
+                filename = f"{name}.joblib"
+                joblib.dump(estimator, output_path / filename)
+            else:
+                continue
+            model_files[name] = filename
+        model_filename = model_files.get(selected)
+
+    per_shop_selected = _select_by_group(report.get("validation_per_shop", {}), selected)
+    per_product_selected = _select_by_group(report.get("validation_per_product", {}), selected)
 
     report["model_file"] = model_filename
+    report["model_files"] = model_files
+    report["per_shop_selected_method"] = per_shop_selected
+    report["per_product_selected_method"] = per_product_selected
     provenance_flags = []
     for frame in (sales, unmet_demand):
         if frame is None or frame.empty:
@@ -546,7 +570,10 @@ def train_and_evaluate(
     report["accuracy_warning"] = (
         "Results on synthetic data do not establish real-world forecasting accuracy."
     )
-    report["generated_at"] = pd.Timestamp.now(tz="UTC").isoformat()
+    generated_at = pd.Timestamp.now(tz="UTC").isoformat()
+    model_version = f"v1-{generated_at[:19].replace(':', '')}"
+    report["generated_at"] = generated_at
+    report["model_version"] = model_version
     report["feature_columns"] = FEATURE_COLUMNS
     serializable = {key: value for key, value in report.items() if key != "estimators"}
     (output_path / "evaluation.json").write_text(
@@ -558,8 +585,12 @@ def train_and_evaluate(
             {
                 "selected_method": selected,
                 "model_file": model_filename,
+                "model_files": model_files,
+                "model_version": model_version,
+                "per_shop_selected_method": per_shop_selected,
+                "per_product_selected_method": per_product_selected,
                 "feature_columns": FEATURE_COLUMNS,
-                "training_date": pd.Timestamp.now(tz="UTC").isoformat(),
+                "training_date": generated_at,
                 "evaluation": report["metrics"],
                 "validation_metrics": report["validation_metrics"],
                 "selection_horizon_days": report["selection_horizon_days"],

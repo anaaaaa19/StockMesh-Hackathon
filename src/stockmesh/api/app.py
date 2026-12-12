@@ -19,7 +19,9 @@ from stockmesh.db.seed import seed_demo_data
 from stockmesh.api.business_routes import business_router
 from stockmesh.api.execution_routes import execution_router
 from stockmesh.api.geo_routes import geo_router
+from stockmesh.api.kirana_routes import kirana_router
 from stockmesh.api.simulation_routes import simulation_router
+from stockmesh.services.kirana import SESSION_COOKIE_NAME, resolve_shop_session
 from stockmesh.services.execution import expire_transactions
 from stockmesh.catalog.matching import match_shop_product
 from stockmesh.forecasting.data import load_training_data
@@ -129,6 +131,10 @@ def _shop_access(
             if key is not None and key["shop_id"] == shop_id:
                 return
 
+    session = resolve_shop_session(database, request.cookies.get(SESSION_COOKIE_NAME))
+    if session is not None and session["shop_id"] == shop_id:
+        return
+
     allow_demo_header = (
         request.app.state.demo_mode
         and os.environ.get("STOCKMESH_ALLOW_DEMO_HEADER", "").casefold() == "true"
@@ -215,6 +221,7 @@ def create_app(database: Database | None = None) -> FastAPI:
     app.include_router(execution_router(_database, _admin_access, _shop_access))
     app.include_router(geo_router(_database, _admin_access, _shop_access))
     app.include_router(business_router(_database, _admin_access, _shop_access))
+    app.include_router(kirana_router(_database, _shop_access))
     app.include_router(simulation_router(_admin_access))
     app.mount("/geo-assets", StaticFiles(directory=Path(__file__).resolve().parents[1] / "static"), name="geo-assets")
 
@@ -263,10 +270,15 @@ def create_app(database: Database | None = None) -> FastAPI:
             "database": "sqlite" if db.is_sqlite else "postgresql",
         }
 
+    @app.get("/", response_class=HTMLResponse, include_in_schema=False)
     @app.get("/dashboard", response_class=HTMLResponse)
     def dashboard():
         html_path = Path(__file__).resolve().parents[1] / "static" / "dashboard.html"
         return html_path.read_text(encoding="utf-8")
+
+    @app.get("/favicon.ico", include_in_schema=False)
+    def favicon():
+        return Response(status_code=204)
 
     @app.get("/shops/{shop_id}")
     def get_shop(
@@ -277,7 +289,7 @@ def create_app(database: Database | None = None) -> FastAPI:
         with db.connection() as connection:
             shop = db.execute(
                 connection,
-                "SELECT shop_id, name, city, timezone, size_tier "
+                "SELECT shop_id, name, city, timezone, size_tier, owner_name, contact_phone "
                 "FROM shops WHERE shop_id = ?",
                 (shop_id,),
             ).fetchone()
@@ -380,7 +392,7 @@ def create_app(database: Database | None = None) -> FastAPI:
         db: Database = Depends(_database),
     ):
         _ensure_shop_product(db, shop_id, shop_product_id)
-        return apply_inventory_operation(
+        result = apply_inventory_operation(
             db,
             shop_product_id,
             body.operation,
@@ -388,6 +400,9 @@ def create_app(database: Database | None = None) -> FastAPI:
             idempotency_key=body.idempotency_key,
             note=body.note,
         )
+        if body.operation in {"sale", "purchase", "adjustment", "waste"}:
+            refresh_alerts(db, shop_id, horizons=(7, 14, 30))
+        return result
 
     @app.post("/shops/{shop_id}/inventory/{shop_product_id}/count")
     def set_stock_count(
@@ -453,7 +468,7 @@ def create_app(database: Database | None = None) -> FastAPI:
         db: Database = Depends(_database),
     ):
         _ensure_shop(db, shop_id)
-        return record_unmet_demand(
+        result = record_unmet_demand(
             db,
             shop_id=shop_id,
             shop_product_id=body.shop_product_id,
@@ -464,6 +479,8 @@ def create_app(database: Database | None = None) -> FastAPI:
             reason=body.reason,
             confirmed_shared_id=body.confirmed_shared_id,
         )
+        refresh_alerts(db, shop_id, horizons=(7, 14, 30))
+        return result
 
     @app.post("/shops/{shop_id}/sales/import")
     async def upload_sales(
@@ -477,7 +494,11 @@ def create_app(database: Database | None = None) -> FastAPI:
         content = await file.read(MAX_CSV_BYTES + 1)
         if len(content) > MAX_CSV_BYTES:
             raise HTTPException(status_code=413, detail="CSV file exceeds the 10 MB limit")
-        return import_sales_csv(db, shop_id, content)
+        result = import_sales_csv(db, shop_id, content)
+        if result.get("accepted_rows", 0) > 0:
+            refresh_alerts(db, shop_id, horizons=(7, 14, 30))
+            result["forecasts_refreshed"] = True
+        return result
 
     @app.post("/shops/{shop_id}/invoices/scan")
     async def scan_invoice(
@@ -671,6 +692,9 @@ def create_app(database: Database | None = None) -> FastAPI:
                     "unit": item["unit"],
                     "predicted_demand": item["predicted_demand"],
                     "forecast_method": item["forecast_method"],
+                    "forecast_status": item["forecast_status"],
+                    "model_version": item["model_version"],
+                    "forecast_error": item["forecast_error"],
                     "forecast_confidence": item["forecast_confidence"],
                     "daily_forecast": item["daily_forecast"],
                     "data_quality_flag": item["data_quality_flag"],
@@ -678,6 +702,30 @@ def create_app(database: Database | None = None) -> FastAPI:
                 for item in report["products"]
             ],
         }
+
+    @app.get("/shops/{shop_id}/forecasts/persisted")
+    def shop_persisted_forecasts(
+        shop_id: int,
+        _scope: None = Depends(_shop_access),
+        db: Database = Depends(_database),
+    ):
+        _ensure_shop(db, shop_id)
+        with db.connection() as connection:
+            rows = db.execute(
+                connection,
+                "SELECT f.forecast_id, f.shop_product_id, sp.canonical_product_id, "
+                "cp.standard_name AS product_name, sp.unit, f.as_of_date, f.generated_at, "
+                "f.horizon_days, f.predicted_demand, f.confidence, f.forecast_method, "
+                "f.forecast_status, f.model_version, f.data_freshness, f.contains_synthetic_data "
+                "FROM forecasts f "
+                "JOIN shop_products sp USING (shop_product_id) "
+                "JOIN canonical_products cp USING (canonical_product_id) "
+                "WHERE sp.shop_id = ? "
+                "AND f.as_of_date = (SELECT MAX(f2.as_of_date) FROM forecasts f2 WHERE f2.shop_product_id = f.shop_product_id) "
+                "ORDER BY sp.shop_product_id, f.horizon_days",
+                (shop_id,),
+            ).fetchall()
+        return {"shop_id": shop_id, "forecasts": [dict(row) for row in rows]}
 
     @app.get("/shops/{shop_id}/model-evaluation")
     def shop_model_evaluation(
@@ -693,6 +741,7 @@ def create_app(database: Database | None = None) -> FastAPI:
         return {
             "available": True,
             "selected_method": metadata["selected_method"],
+            "model_version": metadata.get("model_version"),
             "selection_horizon_days": metadata.get("selection_horizon_days"),
             "training_date": metadata["training_date"],
             "validation_cutoff_date": metadata.get("validation_cutoff_date"),
@@ -724,8 +773,10 @@ def create_app(database: Database | None = None) -> FastAPI:
             "overdue_purchase_stock", "outstanding_backorders", "predicted_demand",
             "safety_stock", "target_inventory", "inventory_position", "surplus",
             "transferable_surplus", "shortage", "unmet_demand", "procurement_cost",
-            "selling_price", "replenishment_lead_time", "latitude", "longitude",
+            "selling_price", "replenishment_lead_time", "reorder_point",
+            "recommended_replenishment_quantity", "latitude", "longitude",
             "forecast_horizon_days", "protection_period_days", "forecast_method",
+            "forecast_status", "model_version",
             "forecast_confidence", "forecast_freshness", "data_age_days",
             "freshness_threshold_days", "data_quality_flag", "data_provenance",
             "transfer_allowed", "transfer_recommendation_status", "actionable",
@@ -800,9 +851,18 @@ def create_app(database: Database | None = None) -> FastAPI:
         _scope: None = Depends(_shop_access),
         db: Database = Depends(_database),
         horizon_days: int = Query(default=7, ge=1, le=30),
+        all_horizons: bool = Query(default=True),
     ):
         _ensure_shop(db, shop_id)
-        return {"shop_id": shop_id, "created_alerts": refresh_alerts(db, shop_id, requested_horizon_days=horizon_days)}
+        horizons = (7, 14, 30) if all_horizons else (horizon_days,)
+        if horizon_days not in horizons:
+            horizons = (horizon_days, *horizons)
+        return {
+            "shop_id": shop_id,
+            "created_alerts": refresh_alerts(
+                db, shop_id, requested_horizon_days=horizon_days, horizons=horizons
+            ),
+        }
 
     @app.get("/admin/network/analysis", dependencies=[Depends(_admin_access)])
     def network_analysis(

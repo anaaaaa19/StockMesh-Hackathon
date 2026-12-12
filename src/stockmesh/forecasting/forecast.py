@@ -78,6 +78,7 @@ def forecast_demand(
     *,
     model=None,
     model_name: str = "moving_average",
+    model_version: str | None = None,
     shop_id: int = 0,
     canonical_product_id: int = 0,
     shop_size_factor: float = 1.0,
@@ -108,19 +109,25 @@ def forecast_demand(
         unmet_history = [0.0] * len(demand_history)
 
     if len(ordered):
-        last_day = ordered["sale_date"].iloc[-1]
-        history_is_sparse = any(
-            (later - earlier).days != 1
-            for earlier, later in zip(
-                ordered["sale_date"], ordered["sale_date"].iloc[1:]
-            )
-        )
+        # Fill missing intermediate calendar days with zero sales so rolling features stay aligned.
+        by_day = {
+            row_day: (float(d_val), float(u_val))
+            for row_day, d_val, u_val in zip(ordered["sale_date"], demand_history, unmet_history)
+        }
+        first_day = min(by_day)
+        last_day = max(by_day)
+        span_days = (last_day - first_day).days + 1
+        calendar = [first_day + timedelta(days=offset) for offset in range(span_days)]
+        history_is_sparse = len(by_day) < len(calendar) and len(by_day) < 14
+        demand_history = [by_day.get(day, (0.0, 0.0))[0] for day in calendar]
+        unmet_history = [by_day.get(day, (0.0, 0.0))[1] for day in calendar]
     else:
         last_day = date.today() - timedelta(days=1)
         history_is_sparse = False
 
-    fallback = model is None or len(demand_history) < 14 or history_is_sparse
-    if fallback:
+    error_message = None
+    insufficient = len(demand_history) < 14 or history_is_sparse
+    if insufficient or model is None or model_name == "moving_average":
         value, method = _fallback_value(
             demand_history, merchant_estimate, neighborhood_estimate
         )
@@ -129,33 +136,46 @@ def forecast_demand(
         values = [value] * horizon_days
         confidence = (
             "low"
-            if history_is_sparse or len(demand_history) < 30
+            if insufficient
             else "medium"
         )
+        forecast_status = "INSUFFICIENT_DATA" if insufficient else "BASELINE"
+        resolved_version = model_version or "baseline-v1"
     else:
         method = model_name
         values = []
         confidence = "medium" if len(demand_history) < 30 else "high"
         known_events = set(event_dates)
-        for day_offset in range(1, horizon_days + 1):
-            forecast_date = last_day + timedelta(days=day_offset)
-            row = features_from_history(
-                demand_history,
-                unmet_history,
-                forecast_date,
-                shop_id=shop_id,
-                canonical_product_id=canonical_product_id,
-                shop_size_factor=shop_size_factor,
-                category_code=category_code,
-                is_local_event=forecast_date in known_events,
+        forecast_status = "TRAINED"
+        resolved_version = model_version or f"{model_name}-v1"
+        try:
+            for day_offset in range(1, horizon_days + 1):
+                forecast_date = last_day + timedelta(days=day_offset)
+                row = features_from_history(
+                    demand_history,
+                    unmet_history,
+                    forecast_date,
+                    shop_id=shop_id,
+                    canonical_product_id=canonical_product_id,
+                    shop_size_factor=shop_size_factor,
+                    category_code=category_code,
+                    is_local_event=forecast_date in known_events,
+                )
+                predicted = max(
+                    0.0,
+                    float(model.predict(np.asarray([row], dtype=float))[0]),
+                )
+                values.append(predicted)
+                demand_history.append(predicted)
+                unmet_history.append(0.0)
+        except Exception as exc:
+            forecast_status = "FAILED"
+            error_message = str(exc)
+            value, method = _fallback_value(
+                demand_history, merchant_estimate, neighborhood_estimate
             )
-            predicted = max(
-                0.0,
-                float(model.predict(np.asarray([row], dtype=float))[0]),
-            )
-            values.append(predicted)
-            demand_history.append(predicted)
-            unmet_history.append(0.0)
+            values = [value] * horizon_days
+            confidence = "low"
 
     start_day = last_day + timedelta(days=1)
     daily = [
@@ -164,6 +184,7 @@ def forecast_demand(
             "predicted_demand": float(value),
             "confidence": confidence,
             "method": method,
+            "forecast_status": forecast_status,
         }
         for offset, value in enumerate(values)
     ]
@@ -172,5 +193,8 @@ def forecast_demand(
         "predicted_demand": float(sum(values)),
         "confidence": confidence,
         "method": method,
+        "forecast_status": forecast_status,
+        "model_version": resolved_version,
+        "error": error_message,
         "daily": daily,
     }

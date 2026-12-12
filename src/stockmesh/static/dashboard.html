@@ -1,251 +1,201 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <link rel="icon" href="data:,">
-  <title>StockMesh Inventory Demo</title>
-  <style>
-    :root { color-scheme: light; font-family: Segoe UI, sans-serif; color: #17212b; background: #f3f6f8; }
-    body { margin: 0 auto; max-width: 1180px; padding: 28px 20px 56px; }
-    header { display: flex; justify-content: space-between; gap: 20px; align-items: end; flex-wrap: wrap; }
-    h1 { margin: 0 0 6px; font-size: 30px; }
-    p { color: #596975; margin: 0; }
-    form, .panel, .metric { background: white; border: 1px solid #dfe6eb; border-radius: 12px; }
-    form { display: flex; gap: 10px; align-items: end; flex-wrap: wrap; padding: 16px; margin: 24px 0; }
-    label { display: grid; gap: 5px; font-size: 12px; color: #596975; }
-    input { box-sizing: border-box; border: 1px solid #cbd6dd; border-radius: 7px; padding: 10px; min-width: 150px; }
-    input[type=password] { min-width: 280px; }
-    button { border: 0; border-radius: 7px; background: #176b58; color: white; font-weight: 600; padding: 11px 16px; cursor: pointer; }
-    button:disabled { opacity: .6; cursor: wait; }
-    .metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(155px, 1fr)); gap: 12px; margin-bottom: 18px; }
-    .metric { padding: 16px; }
-    .metric span { display: block; color: #596975; font-size: 12px; }
-    .metric strong { display: block; margin-top: 6px; font-size: 23px; }
-    .grid { display: grid; grid-template-columns: 2fr 1fr; gap: 16px; }
-    .panel { padding: 18px; overflow: auto; margin-bottom: 16px; }
-    h2 { margin: 0 0 14px; font-size: 17px; }
-    table { border-collapse: collapse; width: 100%; font-size: 13px; }
-    th, td { padding: 9px 8px; border-bottom: 1px solid #e8edf0; text-align: left; white-space: nowrap; }
-    th { color: #596975; font-weight: 600; }
-    .status { padding: 12px 14px; margin: 16px 0; background: #e8f3ef; border-radius: 8px; color: #176b58; }
-    .status.error { background: #fff0ed; color: #a53d2a; }
-    .muted { color: #71818c; font-size: 12px; line-height: 1.5; }
-    @media (max-width: 760px) { .grid { grid-template-columns: 1fr; } body { padding: 20px 12px 40px; } input[type=password] { min-width: 220px; } }
-  </style>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>StockMesh — Smart Retail Management</title>
+  <link rel="icon" href="data:," />
+  <link rel="stylesheet" href="/geo-assets/maplibre/maplibre-gl.css" />
+  <link rel="stylesheet" href="/geo-assets/kirana.css" />
 </head>
 <body>
-  <header>
-    <div>
-      <h1>StockMesh Inventory</h1>
-      <p>Local subsystem demo · forecasts and recommendations require shopkeeper review.</p>
+  <!-- Dual Entry Screen: Existing Shop Login + Register a New Shop -->
+  <main id="setup-screen" class="setup-shell">
+    <div id="auth-landing" class="setup-stack">
+      <div class="setup-hero">
+        <div class="brand-icon" aria-hidden="true" style="width:52px;height:52px;border-radius:14px;">
+          <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3 9l9-6 9 6v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>
+            <polyline points="9 22 9 12 15 12 15 22"/>
+          </svg>
+        </div>
+        <div class="brand-title" style="font-size:24px;color:var(--green-dark)">StockMesh</div>
+        <h1 style="font-size:26px;letter-spacing:-0.02em">Welcome to StockMesh</h1>
+        <p class="setup-sub" style="margin-bottom:4px">Smart inventory management for your shop</p>
+      </div>
+
+      <section class="setup-card" aria-labelledby="existing-heading">
+        <div class="card-header-icon">
+          <div class="soft-icon-box" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>
+          </div>
+          <div>
+            <h2 id="existing-heading" style="font-size:19px">Existing Shop</h2>
+            <p style="font-size:13px;color:var(--muted)">Already have a registered StockMesh shop?</p>
+          </div>
+        </div>
+
+        <div id="setup-error" class="notice error" hidden role="alert"></div>
+
+        <form id="setup-form" class="form-stack">
+          <label class="field">
+            <span>Shop ID</span>
+            <input id="setup-shop-id" type="number" min="1" step="1" placeholder="Enter your Shop ID (e.g. 11)" required autocomplete="off" />
+          </label>
+
+          <label class="field">
+            <span>API Key</span>
+            <div class="pw-wrap">
+              <input id="setup-api-key" type="password" placeholder="Enter your API Key" required autocomplete="current-password" />
+              <button type="button" id="toggle-api-vis" class="pw-toggle" aria-label="Show API Key">Show</button>
+            </div>
+          </label>
+
+          <button id="setup-submit" class="btn" type="submit">Login to Your Shop &rarr;</button>
+        </form>
+      </section>
+
+      <section class="setup-card" aria-labelledby="new-shop-heading">
+        <div class="card-header-icon" style="margin-bottom:12px">
+          <div class="soft-icon-box" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 9l9-6 9 6v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><line x1="12" y1="10" x2="12" y2="16"/><line x1="9" y1="13" x2="15" y2="13"/></svg>
+          </div>
+          <div>
+            <h2 id="new-shop-heading" style="font-size:19px">New Shop</h2>
+            <p style="font-size:13px;color:var(--muted)">New to StockMesh? Register your shop and get started.</p>
+          </div>
+        </div>
+        <button id="open-register-btn" class="btn soft-green" style="width:100%" type="button">Register a New Shop &rarr;</button>
+      </section>
+
+      <div class="setup-footer" style="justify-content:center;border-top:0;margin-top:0">
+        <span>Advanced &amp; Admin Views:</span>
+        <a href="/dashboard/map">Network Map</a>
+        <a href="/dashboard/analytics">Business Analytics</a>
+        <a href="/dashboard/simulation">Digital Twin</a>
+        <a href="/docs">API Docs</a>
+      </div>
     </div>
-    <nav aria-label="Dashboard navigation"><a href="/dashboard/map">Network map</a> · <a href="/dashboard/analytics">Business analytics</a> · <a href="/dashboard/simulation">Digital twin</a> · <a href="/docs">API documentation</a></nav>
-  </header>
-  <form id="connect-form">
-    <label>Shop ID<input id="shop-id" type="number" min="1" value="1" required></label>
-    <label>Shop API key<input id="api-key" type="password" autocomplete="off" placeholder="Bearer key" required></label>
-    <button id="load-button" type="submit">Load shop data</button>
-    <button id="refresh-button" type="button">Refresh analysis and alerts</button>
-  </form>
-  <div id="status" class="status" role="status">Enter a shop ID and API key to load the dashboard.</div>
-  <section id="metrics" class="metrics" aria-live="polite"></section>
-  <div class="grid">
-    <section class="panel">
-      <h2>Inventory and recommendations</h2>
-      <table>
-        <thead><tr><th>Product</th><th>On hand</th><th>Reserved</th><th>Available</th><th>Incoming</th><th>Overdue POs</th><th>Backorders</th><th>Position</th><th>Forecast</th><th>Horizon</th><th>Safety stock</th><th>Target</th><th>Shortage</th><th>Surplus</th><th>Transferable</th><th>Actionable</th><th>Transfer status</th><th>Forecast freshness</th><th>Data provenance</th></tr></thead>
-        <tbody id="inventory-rows"></tbody>
-      </table>
-    </section>
-    <section class="panel">
-      <h2>Recorded unmet demand</h2>
-      <table>
-        <thead><tr><th>Product</th><th>Requests</th><th>Unmet</th><th>Revenue estimate</th></tr></thead>
-        <tbody id="unmet-rows"></tbody>
-      </table>
-      <p class="muted">Only merchant-recorded unmet demand is summarized. Unrecorded missed sales are not inferred.</p>
-    </section>
+
+    <!-- Multi-step New Shop Registration Wizard -->
+    <section id="register-wizard" class="wizard-card" hidden aria-label="New shop registration"></section>
+  </main>
+
+  <!-- Unified Authenticated Shopkeeper App Shell -->
+  <div id="app-shell" class="app-shell" hidden>
+    <aside id="sidebar" class="sidebar" aria-label="Primary navigation">
+      <div class="sidebar-top">
+        <div class="brand-row">
+          <div class="brand-icon" aria-hidden="true">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M3 9l9-6 9 6v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>
+              <polyline points="9 22 9 12 15 12 15 22"/>
+            </svg>
+          </div>
+          <div class="brand-text">
+            <div class="brand-title">StockMesh</div>
+            <div class="brand-sub">Retail Intelligence</div>
+          </div>
+        </div>
+        <button id="sidebar-collapse-btn" class="collapse-btn" type="button" title="Collapse sidebar" aria-label="Collapse sidebar">«</button>
+      </div>
+
+      <nav class="nav-list" id="sidebar-nav">
+        <button class="nav-item active" data-view="home" type="button">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+          <span>Overview</span>
+        </button>
+        <button class="nav-item" data-view="inventory" type="button">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/></svg>
+          <span>My Inventory</span>
+        </button>
+        <button class="nav-item" data-view="predictions" type="button">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+          <span>Demand &amp; Forecast</span>
+        </button>
+        <button class="nav-item" data-view="nearby" type="button">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"/><circle cx="12" cy="10" r="3"/></svg>
+          <span>Find Stock Nearby</span>
+        </button>
+        <button class="nav-item" data-view="orders" type="button">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+          <span>Orders &amp; Transfers</span>
+        </button>
+        <button class="nav-item" data-view="buy" type="button">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="9" cy="21" r="1"/><circle cx="20" cy="21" r="1"/><path d="M1 1h4l2.68 13.39a2 2 0 0 0 2 1.61h9.72a2 2 0 0 0 2-1.61L23 6H6"/></svg>
+          <span>Buy Stock</span>
+        </button>
+        <button class="nav-item" data-view="transport" type="button">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="1" y="3" width="15" height="13"/><polygon points="16 8 20 8 23 11 23 16 16 16 16 8"/><circle cx="5.5" cy="18.5" r="2.5"/><circle cx="18.5" cy="18.5" r="2.5"/></svg>
+          <span>Logistics &amp; Routes</span>
+        </button>
+        <button class="nav-item" data-view="finances" type="button">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="6" width="20" height="12" rx="2"/><circle cx="12" cy="12" r="2"/></svg>
+          <span>Sales &amp; Money</span>
+        </button>
+        <button class="nav-item" data-view="insights" type="button">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>
+          <span>Analytics</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <button class="nav-item" data-view="settings" type="button">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l-.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          <span>Settings &amp; Shop Profile</span>
+        </button>
+      </div>
+    </aside>
+
+    <div class="main-area">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button id="menu-toggle" class="btn secondary menu-btn" type="button" aria-label="Open menu">Menu</button>
+          <div class="shop-pill">
+            <div style="min-width: 0;">
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                <span id="topbar-shop-name" class="shop-pill-name">Loading shop...</span>
+                <span id="topbar-mode-badge" class="mode-badge demo" hidden>DEMO MODE</span>
+              </div>
+              <div id="topbar-shop-meta" class="shop-pill-meta">Shop ID: --</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="topbar-right">
+          <div class="global-search-wrap">
+            <input id="global-search-input" type="search" placeholder="Search products, orders, or pages..." autocomplete="off" aria-label="Global search" />
+            <div id="global-search-results" class="popover" hidden style="right:auto;left:0;width:320px"></div>
+          </div>
+          <button id="notif-btn" class="icon-btn" type="button" aria-label="Notifications">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
+            <span id="notif-count" class="badge-dot" hidden>0</span>
+          </button>
+          <button id="avatar-btn" class="avatar-pill" type="button" aria-label="Shop settings">S</button>
+          <div id="notif-popover" class="popover" hidden></div>
+        </div>
+      </header>
+
+      <main id="view-root" class="content" aria-live="polite"></main>
+    </div>
+
+    <nav class="mobile-nav" aria-label="Quick mobile navigation">
+      <button type="button" class="active" data-view="home">Home</button>
+      <button type="button" data-view="inventory">Stock</button>
+      <button type="button" data-view="nearby">Nearby</button>
+      <button type="button" data-view="transport">Routes</button>
+      <button type="button" data-view="orders">Orders</button>
+    </nav>
   </div>
-  <section class="panel">
-    <h2>Recent historical sales</h2>
-    <table>
-      <thead><tr><th>Date</th><th>Product ID</th><th>Quantity</th><th>Sales amount</th><th>Provenance</th></tr></thead>
-      <tbody id="sales-rows"></tbody>
-    </table>
-  </section>
-  <section class="panel">
-    <h2>Active alerts</h2>
-    <table>
-      <thead><tr><th>Date</th><th>Product ID</th><th>Type</th><th>Message</th></tr></thead>
-      <tbody id="alert-rows"></tbody>
-    </table>
-  </section>
-  <section class="panel">
-    <h2>Model comparison</h2>
-    <p id="model-note" class="muted">Train and evaluate a model to populate metrics.</p>
-    <table>
-      <thead><tr><th>Horizon</th><th>Method</th><th>MAE</th><th>RMSE</th><th>WAPE</th><th>Bias</th></tr></thead>
-      <tbody id="model-rows"></tbody>
-    </table>
-  </section>
-  <script>
-    const form = document.getElementById("connect-form");
-    const statusBox = document.getElementById("status");
-    const loadButton = document.getElementById("load-button");
-    const refreshButton = document.getElementById("refresh-button");
-    const number = value => Number(value || 0).toLocaleString(undefined, { maximumFractionDigits: 2 });
-    const addCell = (row, value) => {
-      const cell = document.createElement("td");
-      cell.textContent = value == null ? "—" : String(value);
-      row.appendChild(cell);
-    };
-    const setStatus = (message, isError = false) => {
-      statusBox.textContent = message;
-      statusBox.classList.toggle("error", isError);
-    };
-    async function fetchJson(url, key, method = "GET") {
-      const response = await fetch(url, {
-        method,
-        headers: { Authorization: `Bearer ${key}` }
-      });
-      if (!response.ok) {
-        const detail = await response.json().catch(() => ({}));
-        throw new Error(detail.detail || `Request failed (${response.status})`);
-      }
-      return response.json();
-    }
-    function renderMetrics(report, unmet, alerts) {
-      const values = [
-        ["Products", report.total_products],
-        ["Shortage products", report.shortage_products],
-        ["Surplus products", report.surplus_products],
-        ["Stale forecasts", report.stale_forecast_products],
-        ["Recorded unmet units", unmet.products.reduce((sum, item) => sum + Number(item.unmet_quantity || 0), 0)],
-        ["Active alerts", alerts.alerts.length]
-      ];
-      const container = document.getElementById("metrics");
-      container.replaceChildren();
-      values.forEach(([label, value]) => {
-        const card = document.createElement("div");
-        card.className = "metric";
-        const caption = document.createElement("span");
-        caption.textContent = label;
-        const metric = document.createElement("strong");
-        metric.textContent = number(value);
-        card.append(caption, metric);
-        container.appendChild(card);
-      });
-    }
-    function renderRows(targetId, rows, columns) {
-      const body = document.getElementById(targetId);
-      body.replaceChildren();
-      rows.forEach(item => {
-        const row = document.createElement("tr");
-        columns.forEach(column => addCell(row, column(item)));
-        body.appendChild(row);
-      });
-    }
-    form.addEventListener("submit", async event => {
-      event.preventDefault();
-      const shopId = document.getElementById("shop-id").value;
-      const key = document.getElementById("api-key").value.trim();
-      loadButton.disabled = true;
-      setStatus("Loading shop inventory, unmet-demand summaries, and alerts…");
-      try {
-        const [report, unmet, alerts, sales, model] = await Promise.all([
-          fetchJson(`/shops/${shopId}/analysis?horizon_days=7`, key),
-          fetchJson(`/shops/${shopId}/unmet-demand/analysis`, key),
-          fetchJson(`/shops/${shopId}/alerts`, key),
-          fetchJson(`/shops/${shopId}/sales?limit=50`, key),
-          fetchJson(`/shops/${shopId}/model-evaluation`, key)
-        ]);
-        renderMetrics(report, unmet, alerts);
-        renderRows("inventory-rows", report.products, [
-          item => item.product_name,
-          item => `${number(item.current_stock)} ${item.unit}`,
-          item => `${number(item.reserved_stock)} ${item.unit}`,
-          item => `${number(item.available_stock)} ${item.unit}`,
-          item => `${number(item.confirmed_incoming_stock)} ${item.unit}`,
-          item => `${number(item.overdue_purchase_stock)} ${item.unit}`,
-          item => `${number(item.outstanding_backorders)} ${item.unit}`,
-          item => `${number(item.inventory_position)} ${item.unit}`,
-          item => number(item.predicted_demand),
-          item => `${item.forecast_horizon_days} days`,
-          item => number(item.safety_stock),
-          item => number(item.target_inventory),
-          item => number(item.shortage),
-          item => number(item.surplus),
-          item => `${number(item.transferable_surplus)} ${item.unit}`,
-          item => item.actionable
-            ? "Yes"
-            : `No · ${(item.non_actionable_reasons || []).join(", ")}`,
-          item => item.transfer_recommendation_status,
-          item => item.forecast_freshness === "fresh"
-            ? `Fresh · ${item.data_age_days}d old`
-            : `${item.forecast_freshness} · ${item.data_age_days == null ? "no data" : `${item.data_age_days}d old`}`,
-          item => `${item.data_provenance} · ${item.data_quality_flag}`
-        ]);
-        renderRows("unmet-rows", unmet.products, [
-          item => item.product_name || item.unresolved_product_name || `Product ${item.shop_product_id || "unmatched"}`,
-          item => item.event_count,
-          item => number(item.unmet_quantity),
-          item => item.estimated_revenue_opportunity == null ? "Not available" : number(item.estimated_revenue_opportunity)
-        ]);
-        renderRows("sales-rows", sales.sales, [
-          item => item.sale_date,
-          item => item.shop_product_id,
-          item => number(item.quantity_sold),
-          item => item.sales_amount == null ? "—" : number(item.sales_amount),
-          item => item.is_synthetic ? "synthetic" : "merchant"
-        ]);
-        renderRows("alert-rows", alerts.alerts, [
-          item => item.as_of_date,
-          item => item.shop_product_id,
-          item => item.alert_type,
-          item => item.message
-        ]);
-        const modelNote = document.getElementById("model-note");
-        const modelRows = [];
-        if (model.available) {
-          modelNote.textContent = `${model.selected_method} · ${model.training_date} · ${model.accuracy_warning}`;
-          Object.entries(model.metrics).forEach(([horizon, methods]) => {
-            Object.entries(methods).forEach(([method, metrics]) => {
-              modelRows.push({ horizon, method, ...metrics });
-            });
-          });
-        } else {
-          modelNote.textContent = model.detail || "Model evaluation is not available yet.";
-        }
-        renderRows("model-rows", modelRows, [
-          item => `${item.horizon} days`,
-          item => item.method,
-          item => item.mae == null ? "—" : number(item.mae),
-          item => item.rmse == null ? "—" : number(item.rmse),
-          item => item.wape == null ? "—" : number(item.wape),
-          item => item.bias == null ? "—" : number(item.bias)
-        ]);
-        setStatus(`Loaded shop ${shopId} · latest demand data as of ${report.as_of_date} · ${report.stale_forecast_products} stale forecasts · forecasts are decision support.`);
-      } catch (error) {
-        setStatus(error.message, true);
-      } finally {
-        loadButton.disabled = false;
-      }
-    });
-    refreshButton.addEventListener("click", async () => {
-      const shopId = document.getElementById("shop-id").value;
-      const key = document.getElementById("api-key").value.trim();
-      refreshButton.disabled = true;
-      setStatus("Refreshing inventory analysis, forecasts, and alerts…");
-      try {
-        await fetchJson(`/shops/${shopId}/alerts/refresh`, key, "POST");
-        form.requestSubmit();
-      } catch (error) {
-        setStatus(error.message, true);
-      } finally {
-        refreshButton.disabled = false;
-      }
-    });
-  </script>
+
+  <!-- Shared Modal & Toast Stack -->
+  <div id="modal-backdrop" class="modal-backdrop" hidden>
+    <div id="modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title"></div>
+  </div>
+  <div id="toast-root" class="toast-stack" aria-live="polite"></div>
+
+  <script src="/geo-assets/chartjs/chart.umd.min.js"></script>
+  <script src="/geo-assets/maplibre/maplibre-gl.js"></script>
+  <script type="module" src="/geo-assets/kirana.js"></script>
 </body>
 </html>

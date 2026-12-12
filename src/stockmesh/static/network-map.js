@@ -1,17 +1,16 @@
+import { createStockMeshMap } from "/geo-assets/maplibre_shared.js";
+
 const get = id => document.getElementById("geo-" + id);
-const leaflet = globalThis.L;
-const map = leaflet?.map(get("map"), { worldCopyJump: true, maxZoom: 19 }).setView([18.52, 73.8567], 12);
-const shapes = map && leaflet.layerGroup().addTo(map);
-const markers = map && leaflet.markerClusterGroup({ showCoverageOnHover: false }).addTo(map);
-const heat = map && leaflet.heatLayer([], { radius: 23, blur: 20, maxZoom: 15 }).addTo(map);
 const colors = { surplus: "#176b58", shortage: "#a53d2a", balanced: "#335973",
   stale: "#805718", missing: "#546670", mixed: "#62467e", supplier: "#315f96",
   depot: "#533a78", route_stop: "#533a78", candidate: "#487c82", allocation: "#087c66",
-  procurement: "#315f96", vehicle_route: "#533a78", transaction_transfer: "#0b6457",
+  procurement: "#315f96", vehicle_route: "#7c3aed", transaction_transfer: "#06b6d4",
   transaction_procurement: "#315f96", intensity: "#ac492c", cell: "#815c99", opportunity: "#a76b27" };
 const symbols = { surplus: "+", shortage: "−", balanced: "=", mixed: "±",
   missing: "?", stale: "?", supplier: "S", depot: "D", route_stop: "•" };
 const filters = ["product", "category", "name", "radius", "horizon", "freshness", "start", "end", "metric", "transaction"];
+
+let mapCtx = null;
 let credentials = null;
 let request = null;
 let layers = {};
@@ -39,8 +38,8 @@ function enabled(name) {
 }
 
 function zoomBounds() {
-  if (!map || !firstFit) return {};
-  const bounds = map.getBounds();
+  if (!mapCtx?.map || !firstFit) return {};
+  const bounds = mapCtx.map.getBounds();
   const normalize = angle => ((angle + 180) % 360 + 360) % 360 - 180;
   const whole = bounds.getEast() - bounds.getWest() >= 359;
   const round = number => Number(number.toFixed(5));
@@ -64,8 +63,8 @@ function query(kind) {
   }
   if (kind === "businesses") {
     if (get("name").value) result.set("name", get("name").value);
-    if (credentials.admin && Number(get("radius").value) > 0 && map) {
-      const center = map.wrapLatLng(map.getCenter());
+    if (credentials.admin && Number(get("radius").value) > 0 && mapCtx?.map) {
+      const center = mapCtx.map.getCenter();
       result.set("radius_km", get("radius").value);
       result.set("latitude", center.lat);
       result.set("longitude", center.lng);
@@ -85,8 +84,62 @@ async function fetchJSON(path, who, options = {}) {
   return body;
 }
 
+async function ensureMap() {
+  if (mapCtx) return mapCtx;
+  mapCtx = await createStockMeshMap(get("map"), { center: [73.8567, 18.52], zoom: 12 });
+  const { map } = mapCtx;
+  const empty = { type: "FeatureCollection", features: [] };
+  mapCtx.setGeoJSON("geo-polygons", empty);
+  mapCtx.setGeoJSON("geo-lines", empty);
+  mapCtx.setGeoJSON("geo-heat", empty);
+
+  map.addLayer({
+    id: "geo-polygons-fill",
+    type: "fill",
+    source: "geo-polygons",
+    paint: { "fill-color": ["get", "color"], "fill-opacity": ["get", "opacity"] },
+  });
+  map.addLayer({
+    id: "geo-lines-solid",
+    type: "line",
+    source: "geo-lines",
+    filter: ["!=", ["get", "dashed"], true],
+    paint: { "line-color": ["get", "color"], "line-width": 3 },
+  });
+  map.addLayer({
+    id: "geo-lines-dashed",
+    type: "line",
+    source: "geo-lines",
+    filter: ["==", ["get", "dashed"], true],
+    paint: { "line-color": ["get", "color"], "line-width": 2.5, "line-dasharray": [2, 2] },
+  });
+  map.addLayer({
+    id: "geo-heat-layer",
+    type: "heatmap",
+    source: "geo-heat",
+    paint: {
+      "heatmap-weight": ["coalesce", ["get", "intensity"], 0.5],
+      "heatmap-intensity": 1.2,
+      "heatmap-radius": 28,
+      "heatmap-color": [
+        "interpolate", ["linear"], ["heatmap-density"],
+        0, "rgba(33,102,172,0)",
+        0.25, "#67e8f9",
+        0.5, "#3b82f6",
+        0.75, "#7c3aed",
+        1, "#f97316"
+      ],
+      "heatmap-opacity": 0.78,
+    },
+  });
+
+  map.on("moveend", () => { render(); if (firstFit) schedule(); });
+  return mapCtx;
+}
+
 async function load() {
   if (!credentials) return;
+  await ensureMap();
   request?.abort();
   request = new AbortController();
   const current = request, who = credentials;
@@ -107,7 +160,7 @@ async function load() {
   if (!firstFit && Object.keys(layers).length) {
     firstFit = true;
     const points = layers.businesses?.features.filter(item => item.geometry.type === "Point") ?? [];
-    if (map && points.length) map.fitBounds(points.map(item => location(item.geometry.coordinates)), { padding: [35, 35], maxZoom: 15 });
+    if (mapCtx && points.length) mapCtx.fitCoordinates(points.map(item => item.geometry.coordinates));
   }
   const active = layers.heat?.metadata ?? layers.cells?.metadata ?? layers.opportunities?.metadata;
   get("heat-legend").textContent = active
@@ -150,8 +203,6 @@ function showRoute(feature) {
   return !["vehicle_route", "depot", "route_stop"].includes(feature.properties.kind) || enabled("routes");
 }
 
-function location(coordinates) { return [coordinates[1], coordinates[0]]; }
-
 function rows(feature) {
   const p = feature.properties;
   if (p.products?.length) {
@@ -167,7 +218,7 @@ function rows(feature) {
   return [[p.label || feature.id, p.kind, p.status || p.freshness, p.product_name ?? p.canonical_product_id, detail]];
 }
 
-function contents(feature) {
+function contentsElement(feature) {
   const div = document.createElement("div");
   const p = feature.properties;
   div.append(node("strong", p.label || feature.id));
@@ -187,76 +238,87 @@ function contents(feature) {
   return div;
 }
 
-function placeDirection(feature, color) {
-  const [from, to] = feature.geometry.coordinates.map(coordinate => map.latLngToLayerPoint(location(coordinate)));
-  if (from.distanceTo(to) < 20) return;
-  const middle = map.layerPointToLatLng(from.add(to).divideBy(2));
-  const arrow = node("span", "▶");
-  arrow.className = "geo-arrow";
-  arrow.style.color = color;
-  arrow.style.transform = `rotate(${Math.atan2(to.y - from.y, to.x - from.x)}rad)`;
-  leaflet.marker(middle, { icon: leaflet.divIcon({ html: arrow, className: "", iconSize: [16, 16] }),
-    interactive: false, keyboard: false }).addTo(shapes);
-}
-
-function icon(text, color, size = 26) {
-  const span = node("span", text);
-  span.className = "geo-mark";
-  span.style.backgroundColor = color;
-  span.style.width = span.style.height = `${size}px`;
-  return leaflet.divIcon({ html: span, iconSize: [size, size], className: "", iconAnchor: [size / 2, size / 2] });
-}
-
-function placeMarkers(points) {
-  for (const feature of points) {
-    const p = feature.properties;
-    const state = p.kind === "shop" ? p.status : p.kind;
-    leaflet.marker(location(feature.geometry.coordinates), {
-      icon: icon(symbols[state] ?? "?", colors[state] ?? colors.missing),
-      title: `${p.label} · ${label(state)}`, alt: `${p.label} · ${label(state)}`,
-    }).bindTooltip(node("span", p.label)).bindPopup(() => contents(feature)).addTo(markers);
-  }
-}
-
 function render() {
   const features = visibleFeatures();
   get("rows").replaceChildren();
-  if (map) {
-    shapes.clearLayers();
-    markers.clearLayers();
-  }
-  const points = [], heatPoints = [];
+  const points = [], heatFeatures = [], lineFeatures = [], polygonFeatures = [];
+
   for (const feature of features) {
     for (const record of rows(feature)) {
       const row = document.createElement("tr");
       for (const value of record) row.append(node("td", value));
       get("rows").append(row);
     }
-    if (!map) continue;
     const p = feature.properties;
     if (p.kind === "intensity" && p.intensity > 0) {
-      heatPoints.push([...location(feature.geometry.coordinates), p.intensity]);
-    }
-    if (feature.geometry.type === "Point" && p.kind !== "intensity") {
+      heatFeatures.push(feature);
+    } else if (feature.geometry.type === "Point") {
       points.push(feature);
-    } else {
+    } else if (feature.geometry.type === "LineString") {
       const color = colors[p.kind] ?? "#41545e";
-      const dashed = feature.geometry.type === "LineString" && p.geometry_provenance !== "osrm_estimated_road";
-      const intensity = p.intensity ?? (p.severity_band === "high" ? .85 : p.severity_band === "moderate" ? .55 : .25);
-      leaflet.geoJSON(feature, {
-        style: { color, dashArray: dashed ? "6 5" : null, weight: p.kind === "candidate" ? 2 : 3,
-          fillOpacity: intensity * .6 },
-        pointToLayer: (_, coordinate) => leaflet.circleMarker(coordinate, {
-          radius: 4 + intensity * 5, fillColor: color, color, fillOpacity: .3,
-        }),
-      }).bindPopup(() => contents(feature)).addTo(shapes);
-      if (p.direction === "pickup_to_delivery") placeDirection(feature, color);
+      const dashed = p.geometry_provenance !== "osrm_estimated_road";
+      lineFeatures.push({
+        type: "Feature",
+        geometry: feature.geometry,
+        properties: { ...p, color, dashed },
+      });
+    } else if (feature.geometry.type === "Polygon" || feature.geometry.type === "MultiPolygon") {
+      const color = colors[p.kind] ?? "#815c99";
+      const intensity = p.intensity ?? (p.severity_band === "high" ? 0.85 : p.severity_band === "moderate" ? 0.55 : 0.25);
+      polygonFeatures.push({
+        type: "Feature",
+        geometry: feature.geometry,
+        properties: { ...p, color, opacity: intensity * 0.45 },
+      });
     }
   }
-  if (map) {
-    heat.setLatLngs(heatPoints);
-    placeMarkers(points);
+
+  if (mapCtx) {
+    mapCtx.clearMarkers();
+    mapCtx.setGeoJSON("geo-heat", { type: "FeatureCollection", features: heatFeatures });
+    mapCtx.setGeoJSON("geo-lines", { type: "FeatureCollection", features: lineFeatures });
+    mapCtx.setGeoJSON("geo-polygons", { type: "FeatureCollection", features: polygonFeatures });
+
+    for (const feature of points) {
+      const p = feature.properties;
+      const state = p.kind === "shop" ? p.status : p.kind;
+      const el = document.createElement("button");
+      el.type = "button";
+      el.className = "geo-mark";
+      el.textContent = symbols[state] ?? "?";
+      el.style.backgroundColor = colors[state] ?? colors.missing;
+      el.style.width = el.style.height = "26px";
+      el.style.border = "0";
+      el.style.cursor = "pointer";
+      el.title = `${p.label} · ${label(state)}`;
+      el.setAttribute("aria-label", `${p.label} · ${label(state)}`);
+
+      const marker = new globalThis.maplibregl.Marker({ element: el }).setLngLat(feature.geometry.coordinates);
+      const popupNode = contentsElement(feature);
+      const popup = new globalThis.maplibregl.Popup({ offset: 18 }).setDOMContent(popupNode);
+      marker.setPopup(popup);
+      marker.addTo(mapCtx.map);
+      // Store cleanup
+      mapCtx._extra = mapCtx._extra || [];
+      mapCtx._extra.push(marker);
+    }
+    const origClear = mapCtx.clearMarkers.bind(mapCtx);
+    if (!mapCtx._wrappedClear) {
+      mapCtx._wrappedClear = true;
+      mapCtx.clearMarkers = () => {
+        origClear();
+        while (mapCtx._extra?.length) mapCtx._extra.pop().remove();
+      };
+    }
   }
+
+  globalThis.__geoMapMeta = {
+    engine: "maplibre-gl",
+    lineCount: lineFeatures.length,
+    heatCount: heatFeatures.length,
+    markerCount: points.length,
+  };
+
   if (!get("rows").children.length) {
     const row = document.createElement("tr"), cell = node("td", "No features for the current filters.");
     cell.colSpan = 5;
@@ -290,7 +352,6 @@ get("refresh").addEventListener("click", load);
 for (const id of filters) get(id).addEventListener("change", schedule);
 get("name").addEventListener("input", schedule);
 get("layers").addEventListener("change", () => { render(); schedule(); });
-map?.on("moveend", () => { render(); if (firstFit) schedule(); });
 get("clear-preview").addEventListener("click", () => { preview = []; get("rejections").replaceChildren(); render(); });
 get("preview").addEventListener("click", async () => {
   if (!credentials?.admin) return;
@@ -316,20 +377,5 @@ get("preview").addEventListener("click", async () => {
   }
 });
 
-function configureTiles(config) {
-  if (!map || !config.tile_url) return;
-  const text = node("span", config.attribution);
-  let attribution = text.outerHTML;
-  if (config.osm_community_tiles) attribution = `${attribution} · <a href="https://www.openstreetmap.org/copyright">OpenStreetMap copyright</a>`;
-  const tiles = leaflet.tileLayer(config.tile_url, {
-    attribution, maxZoom: 19, referrerPolicy: "strict-origin-when-cross-origin",
-  });
-  tiles.once("tileerror", () => {
-    tiles.remove();
-    status("Background tiles unavailable. Business layers remain available.");
-  });
-  tiles.addTo(map);
-}
-
-fetch("/geo/config").then(reply => reply.ok ? reply.json() : {}).then(configureTiles).catch(() => {});
+ensureMap().catch(err => status(err.message, true));
 setInterval(() => { if (credentials && !document.hidden) load(); }, 60_000);

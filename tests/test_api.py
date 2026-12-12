@@ -178,3 +178,15 @@ def test_model_evaluation_exposes_validation_selection_and_supports_old_metadata
     assert response.status_code == 200
     assert response.json()["selection_horizon_days"] is None
     assert response.json()["validation_metrics"] is None
+
+
+def test_root_serves_unified_dashboard_entry_point(tmp_path):
+    database = make_database(tmp_path)
+    client = TestClient(create_app(database))
+
+    root = client.get("/")
+    dashboard = client.get("/dashboard")
+    assert root.status_code == 200
+    assert "text/html" in root.headers["content-type"]
+    assert root.text == dashboard.text
+    assert client.get("/favicon.ico").status_code == 204

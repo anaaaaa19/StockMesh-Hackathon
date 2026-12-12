@@ -82,12 +82,26 @@ def procurement_report(lines, snapshots, verified, events, period, filters, shop
             independent, collective = row["individual_landed_paise"], row["landed_paise"]
             if independent - collective == row["savings_paise"]:
                 comparable.append((independent, collective))
+    supplier_cancelled = sum(
+        1 for line in lines
+        if line["source_kind"] == "procurement"
+        and (shop is None or line["destination_shop_id"] == shop)
+        and start <= line["created_epoch"] < end
+        and any(
+            row["event_type"] == "group_cancelled_requires_fresh_procurement_and_routing"
+            and row["detail"].get("supplier_caused")
+            for row in events.get(line["transaction_id"], [])
+        )
+    )
     metrics = [
         metric("voided_procurement_rate", "Voided proposal-line rate", ratio(voided, line_count), "ratio", "recorded",
                "execution_lines", "Voided lines ÷ procurement lines in created-window proposals. Includes buyer-side cancellation.",
                observed=voided, eligible=line_count, observation="planned procurement lines"),
-        metric("supplier_cancellation_rate", "Supplier-caused cancellation rate", None, "ratio", "recorded", "execution_lines",
-               "Requires a durable supplier-attributed cancellation reason."),
+        metric("supplier_cancellation_rate", "Supplier-caused cancellation rate",
+               ratio(supplier_cancelled, line_count) if supplier_cancelled else None, "ratio", "recorded", "execution_lines",
+               "Requires a durable supplier-attributed cancellation reason.",
+               observed=supplier_cancelled, eligible=line_count, observation="planned procurement lines",
+               reason=None if supplier_cancelled else "Requires a durable supplier-attributed cancellation reason."),
         metric("supplier_lead_time", "Mean verified supplier lead time", ratio(sum(lead_seconds), len(lead_seconds) * 3600),
                "hours", "recorded", "execution_events", "Local confirmation to complete acceptance of procurement shipments.",
                observed=len(lead_seconds), observation="fully accepted procurement lines"),

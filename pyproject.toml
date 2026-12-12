@@ -52,7 +52,7 @@ voice = [
 where = ["src"]
 
 [tool.setuptools.package-data]
-stockmesh = ["static/*.html", "static/*.js", "static/*.css", "static/leaflet/*", "static/leaflet/images/*", "static/chartjs/*"]
+stockmesh = ["static/*.html", "static/*.js", "static/*.css", "static/maplibre/*", "static/chartjs/*"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

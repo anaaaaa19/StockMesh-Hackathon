@@ -12,7 +12,7 @@ from stockmesh.analytics.inventory import (
 from stockmesh.analytics.unmet_demand import analyze_unmet_demand
 from stockmesh.db.database import Database, PROJECT_ROOT
 from stockmesh.forecasting.forecast import SUPPORTED_HORIZONS, forecast_demand
-from stockmesh.forecasting.persistence import load_selected_model
+from stockmesh.forecasting.persistence import load_available_models, load_selected_model
 from stockmesh.preprocessing.units import is_indivisible_unit
 from stockmesh.services.geo_snapshots import record_geo_snapshot
 from stockmesh.services.replay_clock import replay_clock
@@ -79,6 +79,21 @@ def _load_model():
     return model, metadata["selected_method"]
 
 
+def _load_model_bundle():
+    model, method = _load_model()
+    if model is None and method == "moving_average":
+        return {"moving_average": None}, "moving_average", "baseline-v1", {}
+    models = {method: model}
+    metadata = {}
+    if (MODEL_DIRECTORY / "metadata.json").is_file():
+        loaded, metadata = load_available_models(MODEL_DIRECTORY)
+        models.update(loaded)
+    model_version = metadata.get("model_version") or (
+        f"v1-{str(metadata['training_date'])[:10]}" if metadata.get("training_date") else f"{method}-v1"
+    )
+    return models, method, model_version, metadata
+
+
 def analyze_shop_inventory(
     database: Database,
     shop_id: int,
@@ -125,7 +140,14 @@ def analyze_shop_inventory(
         ).fetchall()
         product_rows = list(products)
 
-    model, method = (None, "moving_average") if clock else _load_model()
+    if clock:
+        models, default_method, default_version, metadata = (
+            {"moving_average": None}, "moving_average", "baseline-v1", {}
+        )
+    else:
+        models, default_method, default_version, metadata = _load_model_bundle()
+    per_product_method = metadata.get("per_product_selected_method", {})
+    per_shop_method = metadata.get("per_shop_selected_method", {})
     analyses = []
     for product in product_rows:
         product_id = product["shop_product_id"]
@@ -198,13 +220,24 @@ def analyze_shop_inventory(
             if last_day < date.fromisoformat(str(row["event_date"]))
             <= last_day + timedelta(days=horizon)
         }
+        canonical_id = int(product["canonical_product_id"])
+        chosen_method = (
+            per_product_method.get(str(canonical_id))
+            or per_shop_method.get(str(shop_id))
+            or default_method
+        )
+        if chosen_method not in models and chosen_method != "moving_average":
+            chosen_method = default_method
+        chosen_model = None if chosen_method == "moving_average" else models.get(chosen_method)
+        chosen_version = "baseline-v1" if chosen_method == "moving_average" else default_version
         forecast = forecast_demand(
             history,
             horizon,
-            model=model,
-            model_name=method,
+            model=chosen_model,
+            model_name=chosen_method,
+            model_version=chosen_version,
             shop_id=shop_id,
-            canonical_product_id=int(product["canonical_product_id"]),
+            canonical_product_id=canonical_id,
             shop_size_factor=_SHOP_SIZE_FACTORS.get(shop["size_tier"], 1.0),
             category_code=category_codes.get(product["category"], 0),
             event_dates=event_dates,
@@ -274,6 +307,8 @@ def analyze_shop_inventory(
             or reserved_stock > current_stock
         ):
             non_actionable_reasons.append("invalid_inventory_snapshot")
+        if forecast.get("forecast_status") == "FAILED":
+            non_actionable_reasons.append("forecast_failed")
         recommendation_actionable = not non_actionable_reasons
         safety = estimate_safety_stock(
             demand_history,
@@ -299,7 +334,10 @@ def analyze_shop_inventory(
             forecast_horizon_days=protection_days,
             protection_period_days=protection_days,
             indivisible_unit=is_indivisible_unit(product["unit"]),
-            transfer_allowed=forecast_freshness == "fresh",
+            transfer_allowed=(
+                forecast_freshness == "fresh"
+                and forecast.get("forecast_status") != "FAILED"
+            ),
         )
         unmet_30_day = sum(
             _number(row["unmet_quantity"])
@@ -320,11 +358,16 @@ def analyze_shop_inventory(
                 "selling_price": _number(product["selling_price"]),
                 "procurement_cost": _number(product["procurement_cost"]),
                 "replenishment_lead_time": lead_time,
+                "reorder_point": _number(product["reorder_point"]),
+                "recommended_replenishment_quantity": float(position["shortage"]),
                 "overdue_purchase_stock": overdue_purchase_stock,
                 "latitude": latitude,
                 "longitude": longitude,
                 "unmet_demand": float(unmet_30_day),
                 "forecast_method": forecast["method"],
+                "forecast_status": forecast.get("forecast_status", "BASELINE"),
+                "model_version": forecast.get("model_version"),
+                "forecast_error": forecast.get("error"),
                 "forecast_confidence": forecast["confidence"],
                 "daily_forecast": forecast["daily"],
                 "safety_stock_confidence": safety["confidence"],
@@ -537,9 +580,16 @@ def analyze_shop_unmet_demand(database: Database, shop_id: int) -> dict:
     return {"shop_id": shop_id, "products": products, "neighborhood": neighborhood}
 
 
-def refresh_alerts(database: Database, shop_id: int, *, requested_horizon_days: int = 7) -> int:
+def refresh_alerts(
+    database: Database,
+    shop_id: int,
+    *,
+    requested_horizon_days: int = 7,
+    horizons: tuple[int, ...] | None = None,
+) -> int:
     clock = replay_clock.get()
     captured = clock.now().astimezone(timezone.utc) if clock else datetime.now(timezone.utc)
+    horizon_list = tuple(dict.fromkeys(horizons or (requested_horizon_days,)))
     with database.connection() as connection:
         movement_versions = {
             row["shop_product_id"]: row["movement_version"]
@@ -549,7 +599,11 @@ def refresh_alerts(database: Database, shop_id: int, *, requested_horizon_days: 
                 "WHERE p.shop_id = ? GROUP BY p.shop_product_id", (shop_id,),
             ).fetchall()
         }
-    report = analyze_shop_inventory(database, shop_id, requested_horizon_days=requested_horizon_days)
+    reports = {
+        horizon: analyze_shop_inventory(database, shop_id, requested_horizon_days=horizon)
+        for horizon in horizon_list
+    }
+    primary_horizon = requested_horizon_days if requested_horizon_days in reports else horizon_list[0]
     created = 0
     with database.transaction() as connection:
         database.execute(
@@ -560,73 +614,80 @@ def refresh_alerts(database: Database, shop_id: int, *, requested_horizon_days: 
             "AND active = TRUE",
             (shop_id,),
         )
-        for item in report["products"]:
-            record_geo_snapshot(database, connection, item, captured,
-                                movement_versions.get(item["shop_product_id"], 0))
-            database.execute(
-                connection,
-                "INSERT INTO forecasts "
-                "(shop_product_id, as_of_date, generated_at, horizon_days, "
-                "predicted_demand, confidence, forecast_method, data_freshness, "
-                "contains_synthetic_data) "
-                "VALUES (?, ?, CURRENT_TIMESTAMP, ?, ?, ?, ?, ?, ?) "
-                "ON CONFLICT (shop_product_id, as_of_date, horizon_days, "
-                "forecast_method) DO UPDATE SET "
-                "generated_at = CURRENT_TIMESTAMP, "
-                "predicted_demand = excluded.predicted_demand, "
-                "confidence = excluded.confidence, "
-                "data_freshness = excluded.data_freshness, "
-                "contains_synthetic_data = excluded.contains_synthetic_data",
-                (
-                    item["shop_product_id"],
-                    item["as_of_date"],
-                    item["forecast_horizon_days"],
-                    item["predicted_demand"],
-                    item["forecast_confidence"],
-                    item["forecast_method"],
-                    item["forecast_freshness"],
-                    item["data_provenance"] in {
-                        "synthetic",
-                        "mixed_synthetic_merchant",
-                    },
-                ),
-            )
-            alert_types = []
-            if item["forecast_freshness"] != "fresh":
-                age = item["data_age_days"]
-                if age is None:
-                    message = "No sales or unmet-demand history is available for forecasting"
-                elif age < 0:
-                    message = f"Latest demand data is {-age} days in the future; verify source dates"
-                else:
-                    message = (
-                        f"Latest demand data is {age} days old; refresh sales or unmet-demand "
-                        "data before acting on forecasts"
-                    )
-                alert_types.append(("stale_forecast", message))
-            else:
-                if item["shortage"] > 0:
-                    alert_types.append(("low_stock", f"Projected shortage: {item['shortage']:.3f} {item['unit']}"))
-                if item["surplus"] > 0:
-                    alert_types.append(("surplus", f"Projected surplus: {item['surplus']:.3f} {item['unit']}"))
-                if item["stockout_risk"]:
-                    alert_types.append(("stockout_risk", "Inventory position is at or below safety stock"))
-            for alert_type, message in alert_types:
-                previous = database.execute(
-                    connection,
-                    "SELECT alert_id FROM inventory_alerts "
-                    "WHERE shop_product_id = ? AND alert_type = ? AND as_of_date = ?",
-                    (item["shop_product_id"], alert_type, item["as_of_date"]),
-                ).fetchone()
+        for horizon, report in reports.items():
+            for item in report["products"]:
+                record_geo_snapshot(database, connection, item, captured,
+                                    movement_versions.get(item["shop_product_id"], 0))
                 database.execute(
                     connection,
-                    "INSERT INTO inventory_alerts "
-                    "(shop_product_id, alert_type, as_of_date, message, active) "
-                    "VALUES (?, ?, ?, ?, TRUE) "
-                    "ON CONFLICT (shop_product_id, alert_type, as_of_date) "
-                    "DO UPDATE SET message = excluded.message, active = TRUE",
-                    (item["shop_product_id"], alert_type, item["as_of_date"], message),
+                    "INSERT INTO forecasts "
+                    "(shop_product_id, as_of_date, generated_at, horizon_days, "
+                    "predicted_demand, confidence, forecast_method, data_freshness, "
+                    "contains_synthetic_data, forecast_status, model_version) "
+                    "VALUES (?, ?, CURRENT_TIMESTAMP, ?, ?, ?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT (shop_product_id, as_of_date, horizon_days, "
+                    "forecast_method) DO UPDATE SET "
+                    "generated_at = CURRENT_TIMESTAMP, "
+                    "predicted_demand = excluded.predicted_demand, "
+                    "confidence = excluded.confidence, "
+                    "data_freshness = excluded.data_freshness, "
+                    "contains_synthetic_data = excluded.contains_synthetic_data, "
+                    "forecast_status = excluded.forecast_status, "
+                    "model_version = excluded.model_version",
+                    (
+                        item["shop_product_id"],
+                        item["as_of_date"],
+                        item["forecast_horizon_days"],
+                        item["predicted_demand"],
+                        item["forecast_confidence"],
+                        item["forecast_method"],
+                        item["forecast_freshness"],
+                        item["data_provenance"] in {
+                            "synthetic",
+                            "mixed_synthetic_merchant",
+                        },
+                        item["forecast_status"],
+                        item["model_version"],
+                    ),
                 )
-                if previous is None:
-                    created += 1
+                if horizon != primary_horizon:
+                    continue
+                alert_types = []
+                if item["forecast_freshness"] != "fresh":
+                    age = item["data_age_days"]
+                    if age is None:
+                        message = "No sales or unmet-demand history is available for forecasting"
+                    elif age < 0:
+                        message = f"Latest demand data is {-age} days in the future; verify source dates"
+                    else:
+                        message = (
+                            f"Latest demand data is {age} days old; refresh sales or unmet-demand "
+                            "data before acting on forecasts"
+                        )
+                    alert_types.append(("stale_forecast", message))
+                else:
+                    if item["shortage"] > 0:
+                        alert_types.append(("low_stock", f"Projected shortage: {item['shortage']:.3f} {item['unit']}"))
+                    if item["surplus"] > 0:
+                        alert_types.append(("surplus", f"Projected surplus: {item['surplus']:.3f} {item['unit']}"))
+                    if item["stockout_risk"]:
+                        alert_types.append(("stockout_risk", "Inventory position is at or below safety stock"))
+                for alert_type, message in alert_types:
+                    previous = database.execute(
+                        connection,
+                        "SELECT alert_id FROM inventory_alerts "
+                        "WHERE shop_product_id = ? AND alert_type = ? AND as_of_date = ?",
+                        (item["shop_product_id"], alert_type, item["as_of_date"]),
+                    ).fetchone()
+                    database.execute(
+                        connection,
+                        "INSERT INTO inventory_alerts "
+                        "(shop_product_id, alert_type, as_of_date, message, active) "
+                        "VALUES (?, ?, ?, ?, TRUE) "
+                        "ON CONFLICT (shop_product_id, alert_type, as_of_date) "
+                        "DO UPDATE SET message = excluded.message, active = TRUE",
+                        (item["shop_product_id"], alert_type, item["as_of_date"], message),
+                    )
+                    if previous is None:
+                        created += 1
     return created
