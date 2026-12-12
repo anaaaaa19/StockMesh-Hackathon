@@ -8,6 +8,7 @@ version = "0.1.0"
 description = "Inventory data engineering and forecasting subsystem for StockMesh"
 requires-python = ">=3.10"
 dependencies = [
+    "adaption>=0.7.0",
     "apscheduler>=3.10,<4",
     "fastapi>=0.115",
     "joblib>=1.4",
@@ -46,6 +47,20 @@ ocr = [
 ]
 voice = [
     "openai-whisper>=20231117",
+]
+vision = [
+    "huggingface_hub>=0.25",
+    "onnx>=1.17",
+    "onnxruntime>=1.20",
+    "onnxscript>=0.2",
+    "opencv-python-headless>=4.10",
+    "pillow>=10",
+    "rapidocr_onnxruntime>=1.2",
+    "safetensors>=0.4",
+    "torch>=2.5",
+    "torchvision>=0.20",
+    "transformers>=4.45",
+    "zxing-cpp>=2.2",
 ]
 
 [tool.setuptools.packages.find]

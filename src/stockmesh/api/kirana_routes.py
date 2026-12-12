@@ -1,5 +1,7 @@
 from datetime import date
 from decimal import Decimal
+import hashlib
+import json
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile
@@ -58,8 +60,12 @@ from stockmesh.services.smartscan import (
     SmartScanConflictError,
     SmartScanValidationError,
     analyze_product_scan,
+    classify_smartscan_product,
     confirm_smartscan_product,
+    detect_smartscan_objects,
+    extract_smartscan_ocr,
     get_smartscan_status,
+    recognize_smartscan_barcode,
     save_smartscan_feedback,
 )
 from stockmesh.services.kirana_transfers import (
@@ -263,6 +269,7 @@ class GeocodeAddressBody(BaseModel):
 class SmartScanConfirmBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    shop_id: int | None = Field(default=None, gt=0)
     mode: Literal["auto", "add_to_existing", "create_new"] = "auto"
     existing_shop_product_id: int | None = Field(default=None, gt=0)
     product_name: str = Field(default="", max_length=200)
@@ -648,6 +655,121 @@ def kirana_router(database, shop_access):
     @router.get("/api/smartscan/status")
     def smartscan_global_status():
         return get_smartscan_status()
+
+    def _resolve_auth_shop_id(request: Request, db: Database, requested_shop_id: int | None = None, *, required: bool = True) -> int | None:
+        auth = request.headers.get("authorization") or ""
+        resolved: int | None = None
+        if auth.startswith("Bearer "):
+            token = auth.removeprefix("Bearer ").strip()
+            if token:
+                digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+                with db.connection() as conn:
+                    row = db.execute(
+                        conn,
+                        "SELECT shop_id FROM shop_api_keys WHERE key_hash = ? AND revoked_at IS NULL",
+                        (digest,),
+                    ).fetchone()
+                if row is not None:
+                    resolved = int(row["shop_id"])
+        if resolved is None:
+            sess = resolve_shop_session(db, request.cookies.get(SESSION_COOKIE_NAME))
+            if sess is not None:
+                resolved = int(sess["shop_id"])
+        if resolved is None:
+            if required:
+                raise HTTPException(status_code=401, detail="A valid shop session or API key is required")
+            return None
+        if requested_shop_id is not None and resolved != requested_shop_id:
+            raise HTTPException(status_code=403, detail="Authenticated session does not match requested shop_id")
+        return resolved
+
+    @router.post("/api/smartscan/detect")
+    async def api_smartscan_detect(
+        request: Request,
+        db: Db,
+        file: UploadFile = File(...),
+        score_threshold: float = Form(default=0.45),
+    ):
+        _resolve_auth_shop_id(request, db, required=True)
+        image_bytes = await file.read()
+        try:
+            return detect_smartscan_objects(image_bytes, score_threshold=score_threshold)
+        except SmartScanValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/api/smartscan/classify")
+    async def api_smartscan_classify(
+        request: Request,
+        db: Db,
+        file: UploadFile = File(...),
+        bbox_norm: str | None = Form(default=None),
+    ):
+        _resolve_auth_shop_id(request, db, required=True)
+        image_bytes = await file.read()
+        parsed_box = None
+        if bbox_norm:
+            try:
+                cand = json.loads(bbox_norm)
+                if isinstance(cand, list) and len(cand) == 4:
+                    parsed_box = [float(v) for v in cand]
+            except (ValueError, TypeError) as exc:
+                raise HTTPException(status_code=400, detail="Invalid bbox_norm JSON") from exc
+        try:
+            return classify_smartscan_product(image_bytes, bbox_norm=parsed_box)
+        except SmartScanValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/api/smartscan/ocr")
+    async def api_smartscan_ocr(
+        request: Request,
+        db: Db,
+        file: UploadFile = File(...),
+    ):
+        _resolve_auth_shop_id(request, db, required=True)
+        image_bytes = await file.read()
+        try:
+            return extract_smartscan_ocr(image_bytes)
+        except SmartScanValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/api/smartscan/barcode")
+    async def api_smartscan_barcode(
+        request: Request,
+        db: Db,
+        file: UploadFile | None = File(default=None),
+        barcode: str | None = Form(default=None),
+        shop_id: int | None = Form(default=None),
+    ):
+        resolved_shop_id = _resolve_auth_shop_id(request, db, shop_id, required=True)
+        image_bytes = await file.read() if file is not None else None
+        if not image_bytes and not (barcode or "").strip():
+            raise HTTPException(status_code=400, detail="Provide an image or barcode string.")
+        try:
+            return recognize_smartscan_barcode(
+                db,
+                resolved_shop_id,
+                image_bytes=image_bytes,
+                barcode=barcode,
+            )
+        except SmartScanValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/api/smartscan/confirm")
+    def api_smartscan_confirm(request: Request, body: SmartScanConfirmBody, db: Db):
+        resolved_shop_id = _resolve_auth_shop_id(request, db, body.shop_id, required=True)
+        payload = body.model_dump()
+        payload.pop("shop_id", None)
+        try:
+            return confirm_smartscan_product(db, int(resolved_shop_id), payload)
+        except SmartScanConflictError as exc:
+            raise HTTPException(
+                status_code=409,
+                detail={"message": str(exc), "existing_product": exc.existing_product},
+            ) from exc
+        except SmartScanValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except InventoryNotFound as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @router.get("/shops/{shop_id}/kirana/smartscan/status", dependencies=[Scope])
     def smartscan_shop_status(shop_id: int):

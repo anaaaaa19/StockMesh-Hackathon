@@ -56,7 +56,7 @@ def execution_database(request, tmp_path, monkeypatch):
         fixture = tmp_path / "fixture"
         generate_fresh_demo_dataset(fixture, as_of_date=date.today(), seed=42)
         seed_fresh_demo_data(db, fixture)
-    assert migrate(db) == ["006", "007", "009", "010", "011", "012"]
+    assert migrate(db) == ["006", "007", "009", "010", "011", "012", "013", "014"]
     assert migrate(db) == []
     with db.connection() as connection:
         assert db.execute(connection, "SELECT COUNT(*) AS count FROM historical_sales").fetchone()["count"] == 1080

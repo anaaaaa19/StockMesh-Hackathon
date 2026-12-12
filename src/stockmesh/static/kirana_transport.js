@@ -1,4 +1,5 @@
 import { createStockMeshMap } from "/geo-assets/maplibre_shared.js";
+import { renderHorizontalCarousel, wireCarousels, animateCounters } from "/geo-assets/kirana_ui.js?v=20261213-25";
 
 function esc(v) {
   return String(v ?? "")
@@ -196,11 +197,11 @@ export async function renderTransportDashboard({
         <div class="kpi-card"><div class="kpi-icon">₹</div><div><div class="kpi-value">${esc(plan ? plan.total_distance_km : (s.total_route_distance_km ?? 0))} km</div><div class="kpi-label">${plan ? "Planned Distance" : "Route Distance"} · Est. Cost ${plan ? `₹${esc(plan.estimated_cost_inr)}` : esc(formatINR(s.estimated_delivery_value_paise ?? 0))}</div></div></div>
       </section>
 
-      <!-- Real OR-Tools Route Optimization Control & Comparison Card -->
+      <!-- Route Optimization Control & Comparison Card -->
       <section class="card">
         <div class="card-title">
           <div>
-            <span>Route Optimization Engine ${plan?.is_simulation ? `<span class="pill purple">SIMULATION PREVIEW (Read-Only)</span>` : ""}</span>
+            <span>Delivery Route Planner ${plan?.is_simulation ? `<span class="pill purple">SIMULATION PREVIEW (Read-Only)</span>` : ""}</span>
             <div style="font-size:12px;color:var(--muted);font-weight:400">${eligibleCount} approved/reserved deliveries available · ${availVehicles} vehicles ready</div>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
@@ -210,8 +211,8 @@ export async function renderTransportDashboard({
               <option value="time" ${localState.objective === "time" ? "selected" : ""}>Minimize Delivery Time</option>
               <option value="vehicles" ${localState.objective === "vehicles" ? "selected" : ""}>Maximize Vehicle Utilization</option>
             </select>
-            <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--muted);cursor:pointer;white-space:nowrap" title="Use external OSRM road-network geometry when available">
-              <input type="checkbox" id="tr-use-osrm" ${localState.useOsrm ? "checked" : ""} /> Road Routing (OSRM)
+            <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--muted);cursor:pointer;white-space:nowrap" title="Use road-network routing when available">
+              <input type="checkbox" id="tr-use-osrm" ${localState.useOsrm ? "checked" : ""} /> Road-Network Routing
             </label>
             <button type="button" class="btn sm" id="tr-generate-routes">${data.route_plan ? "Recalculate Routes" : "Generate Routes"}</button>
             <button type="button" class="btn secondary sm" id="tr-simulate-routes">Simulation Preview</button>
@@ -465,6 +466,27 @@ export async function renderTransportDashboard({
             : ""
         }
       </div>
+
+      ${
+        vehicles.length
+          ? renderHorizontalCarousel({
+              id: "tr-vehicles-carousel",
+              title: "Registered Fleet & Active Deliveries",
+              subtitle: "Live vehicles available for local route consolidation",
+              compact: true,
+              items: vehicles,
+              renderItem: (v) => `
+                <div class="sm-carousel-card">
+                  <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:6px">
+                    <div style="font-weight:800;color:#263D20;font-size:13.5px">${esc(v.name || v.vehicle_name || `Vehicle #${v.vehicle_id}`)}</div>
+                    <span class="pill ${v.status === "available" || v.is_available ? "green" : "orange"}">${esc(v.status || (v.is_available ? "Ready" : "Assigned"))}</span>
+                  </div>
+                  <div style="font-size:12px;color:#64734D">${esc(v.vehicle_type || "Delivery Van")} · Cap: <strong class="num">${esc(v.capacity_units || 0)}u</strong></div>
+                  <div style="font-size:12px;color:#263D20">${esc(v.driver_name || v.driver_label || "Shop Fleet")}</div>
+                </div>`,
+            })
+          : ""
+      }
     `;
 
     const shopLat = data.shop?.latitude || 18.5204;
@@ -868,6 +890,8 @@ export async function renderTransportDashboard({
     root.querySelector("#tr-reset-orient")?.addEventListener("click", () => mapCtx?.resetOrientation());
     root.querySelector("#tr-fit-all")?.addEventListener("click", () => mapCtx?.fitCoordinates(allFitCoords));
     root.querySelector("#tr-center-me")?.addEventListener("click", () => map.easeTo({ center: [shopLon, shopLat], zoom: 12.8 }));
+    wireCarousels(root);
+    animateCounters(root);
   }
 
   await refresh();

@@ -16,6 +16,8 @@ from fastapi.staticfiles import StaticFiles
 from stockmesh.db.database import Database
 from stockmesh.db.migrate import migrate
 from stockmesh.db.seed import seed_demo_data
+from stockmesh.vision.runtime import preload_vision_models
+from stockmesh.api.adaption_routes import adaption_router
 from stockmesh.api.business_routes import business_router
 from stockmesh.api.execution_routes import execution_router
 from stockmesh.api.geo_routes import geo_router
@@ -197,6 +199,8 @@ def create_app(database: Database | None = None) -> FastAPI:
             )
             scheduler.start()
         app_instance.state.scheduler = scheduler
+        if os.environ.get("STOCKMESH_PRELOAD_VISION", "true").casefold() not in {"false", "0", "no"}:
+            app_instance.state.vision_status = preload_vision_models()
         try:
             yield
         finally:
@@ -222,6 +226,7 @@ def create_app(database: Database | None = None) -> FastAPI:
     app.include_router(geo_router(_database, _admin_access, _shop_access))
     app.include_router(business_router(_database, _admin_access, _shop_access))
     app.include_router(kirana_router(_database, _shop_access))
+    app.include_router(adaption_router(_database))
     app.include_router(simulation_router(_admin_access))
     app.mount("/geo-assets", StaticFiles(directory=Path(__file__).resolve().parents[1] / "static"), name="geo-assets")
 

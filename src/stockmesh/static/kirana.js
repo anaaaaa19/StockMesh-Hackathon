@@ -1,7 +1,43 @@
 import { createStockMeshMap } from "/geo-assets/maplibre_shared.js";
 import { createRegistrationWizard } from "/geo-assets/kirana_wizard.js";
-import { renderTransportDashboard } from "/geo-assets/kirana_transport.js";
-import { renderSmartScanDashboard } from "/geo-assets/kirana_smartscan.js";
+import { renderTransportDashboard } from "/geo-assets/kirana_transport.js?v=20261213-25";
+import { renderSmartScanDashboard } from "/geo-assets/kirana_smartscan.js?v=20261213-25";
+import { renderAdaptionOptimizationPanel } from "/geo-assets/kirana_adaption.js?v=20261213-18";
+import {
+  animateCounters,
+  wireCarousels,
+  bindExpandables,
+  renderHorizontalCarousel,
+  prefersReducedMotion,
+} from "/geo-assets/kirana_ui.js?v=20261213-25";
+
+if (window.Chart) {
+  window.Chart.defaults.color = "#64734D";
+  window.Chart.defaults.borderColor = "rgba(100, 115, 77, 0.14)";
+  window.Chart.defaults.font.family = '"Nunito", "Segoe UI", system-ui, -apple-system, sans-serif';
+  window.Chart.defaults.font.weight = "600";
+  window.Chart.defaults.animation = prefersReducedMotion() ? false : { duration: 460, easing: "easeOutQuart" };
+}
+
+function enhanceViewMotion(root = $("#view-root")) {
+  if (!root) return;
+  if (!prefersReducedMotion()) {
+    root.classList.remove("view-enter");
+    void root.offsetWidth;
+    root.classList.add("view-enter");
+  }
+  animateCounters(root);
+  wireCarousels(root);
+  bindExpandables(root);
+}
+
+const THEME_DONUT_COLORS = {
+  green: "#315B2A",
+  orange: "#B88435",
+  red: "#B44D44",
+  blue: "#64734D",
+  grey: "#A7B39A",
+};
 
 const state = {
   authenticated: false,
@@ -183,15 +219,6 @@ function showAppShell() {
   const shop = state.shop || {};
   $("#topbar-shop-name").textContent = (shop.name || `Shop #${shop.shop_id || "--"}`).replace("[DEMO DATA] ", "");
   $("#topbar-shop-meta").textContent = `Shop ID: ${shop.shop_id || "--"} · ${shop.city || "India"}`;
-  const badge = $("#topbar-mode-badge");
-  badge.hidden = false;
-  if (shop.is_synthetic) {
-    badge.className = "mode-badge demo";
-    badge.textContent = "DEMO MODE";
-  } else {
-    badge.className = "mode-badge live";
-    badge.textContent = "REAL SHOP";
-  }
   const letter = (shop.owner_name || shop.name || "S").replace("[DEMO DATA] ", "").trim().charAt(0).toUpperCase() || "S";
   $("#avatar-btn").textContent = letter;
 }
@@ -311,17 +338,18 @@ async function navigate(view) {
     state.smartscanCleanup = null;
   }
   setActiveNav(view);
-  if (view === "home") return renderHome();
-  if (view === "inventory") return renderInventory();
-  if (view === "smartscan") return renderSmartScan();
-  if (view === "predictions") return renderPredictions();
-  if (view === "buy") return renderBuyStock();
-  if (view === "nearby") return renderNearby();
-  if (view === "orders") return renderOrders();
-  if (view === "transport") return renderTransport();
-  if (view === "finances") return renderFinances();
-  if (view === "insights") return renderInsights();
-  if (view === "settings") return renderSettings();
+  if (view === "home") await renderHome();
+  else if (view === "inventory") await renderInventory();
+  else if (view === "smartscan") await renderSmartScan();
+  else if (view === "predictions") await renderPredictions();
+  else if (view === "buy") await renderBuyStock();
+  else if (view === "nearby") await renderNearby();
+  else if (view === "orders") await renderOrders();
+  else if (view === "transport") await renderTransport();
+  else if (view === "finances") await renderFinances();
+  else if (view === "insights") await renderInsights();
+  else if (view === "settings") await renderSettings();
+  enhanceViewMotion($("#view-root"));
 }
 
 /* ==================== DATA ENTRY MODALS ==================== */
@@ -656,19 +684,49 @@ async function renderHome() {
       ? data.suggestions
           .map(
             (sg, idx) => `
-        <div class="suggestion-row ${esc(sg.tone || "")}">
-          <div>
-            <div style="font-weight:700">${esc(sg.title)}</div>
-            <div style="font-size:12.5px;color:var(--muted)">${esc(sg.what_happened || sg.detail)}</div>
-            ${sg.why_it_matters ? `<div style="font-size:12px;color:var(--text);margin-top:2px">${esc(sg.why_it_matters)}${sg.expected_benefit_paise ? ` · Est. impact: <strong class="num">${esc(formatINR(sg.expected_benefit_paise))}</strong>` : ""}</div>` : ""}
+        <div class="sm-expand-card ${sg.tone === "orange" ? "suggestion-row orange" : sg.tone === "green" ? "suggestion-row green" : ""}" data-expand-card style="display:grid;gap:8px">
+          <div class="sm-expand-head">
+            <div>
+              <div style="font-weight:700;color:#263D20">${esc(sg.title)}</div>
+              <div style="font-size:12.5px;color:var(--muted)">${esc(sg.what_happened || sg.detail)}</div>
+            </div>
+            <div style="display:inline-flex;gap:6px;align-items:center">
+              ${sg.why_it_matters ? `<button type="button" class="sm-expand-btn" data-expand-toggle aria-expanded="false">Details ▾</button>` : ""}
+              <button type="button" class="btn soft-green sm home-sg-btn" data-sg-idx="${idx}">${esc(sg.action_label || "Open")}</button>
+            </div>
           </div>
-          <button type="button" class="btn soft-green sm home-sg-btn" data-sg-idx="${idx}">${esc(sg.action_label || "Open")}</button>
+          ${
+            sg.why_it_matters
+              ? `<div class="sm-expand-panel" data-expand-panel hidden>
+                  <div>${esc(sg.why_it_matters)}</div>
+                  ${sg.expected_benefit_paise ? `<div>Est. financial impact: <strong class="num">${esc(formatINR(sg.expected_benefit_paise))}</strong></div>` : ""}
+                </div>`
+              : ""
+          }
         </div>`
           )
           .join("")
       : `<div style="color:var(--muted);font-size:14px">No urgent suggestions right now.</div>`;
 
     const topSelling = data.top_selling || [];
+    const topSellingCarouselHtml = topSelling.length
+      ? renderHorizontalCarousel({
+          id: "home-top-carousel",
+          title: `Fast-Moving Products (${state.overviewRange}d)`,
+          subtitle: "Best-selling items ranked by revenue in the selected period",
+          compact: true,
+          items: topSelling,
+          renderItem: (t, idx) => `
+            <div class="sm-carousel-card home-top-card" data-sp-id="${t.shop_product_id || ""}" style="cursor:${t.shop_product_id ? "pointer" : "default"}">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
+                <span class="pill green">#${idx + 1}</span>
+                <span class="num" style="font-size:12.5px;font-weight:700;color:#64734D">${esc(formatQty(t.quantity_sold ?? 0, t.unit || "u"))} sold</span>
+              </div>
+              <div style="font-weight:800;font-size:14px;color:#263D20">${esc(t.product_name)}</div>
+              <div style="font-size:15px;font-weight:800;color:#315B2A" class="num">${esc(formatINR(t.sales_paise || 0))}</div>
+            </div>`,
+        })
+      : "";
     const activityHtml = (data.recent_activity || []).length
       ? data.recent_activity
           .map(
@@ -687,10 +745,7 @@ async function renderHome() {
     $("#view-root").innerHTML = `
       <div class="page-header">
         <div>
-          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-            <h1>${esc(greetingForNow(data.shop?.owner_name))}</h1>
-            <span class="pill green">Open &amp; Operating</span>
-          </div>
+          <h1>${esc(greetingForNow(data.shop?.owner_name))}</h1>
           <div class="page-sub">${esc((data.shop?.name || "Your Shop").replace("[DEMO DATA] ", ""))} · Overview as of ${esc(data.as_of_date || todayLabel())}.</div>
         </div>
         <div class="header-actions">
@@ -729,6 +784,8 @@ async function renderHome() {
         <div class="card"><div class="card-title"><span>Shop Assistant</span><span class="pill green">${(data.suggestions || []).length} actionable</span></div><div class="list-stack">${suggestionsHtml}</div></div>
       </section>
 
+      ${topSellingCarouselHtml}
+
       <section class="grid-even">
         <div class="card"><div class="card-title"><span>Low-Stock Alerts</span></div><div class="list-stack">${alertsHtml}</div></div>
         <div class="card"><div class="card-title"><span>Recent Business Activity</span></div><div>${activityHtml}</div></div>
@@ -746,8 +803,12 @@ async function renderHome() {
       })
     );
     $$("#home-range-tabs .tab-btn").forEach((b) =>
-      b.addEventListener("click", () => { state.overviewRange = Number(b.dataset.days); renderHome(); })
+      b.addEventListener("click", async () => { state.overviewRange = Number(b.dataset.days); await renderHome(); enhanceViewMotion($("#view-root")); })
     );
+    $$(".home-top-card").forEach((c) => {
+      const spId = Number(c.dataset.spId || 0);
+      if (spId) c.addEventListener("click", () => openProductDetailModal(spId));
+    });
     $$(".home-sg-btn").forEach((b) =>
       b.addEventListener("click", () => {
         const sg = (data.suggestions || [])[Number(b.dataset.sgIdx)];
@@ -779,18 +840,17 @@ async function renderHome() {
         type: "line",
         data: {
           labels: trend.map((r) => r.date.slice(5)),
-          datasets: [{ label: "Daily Sales (₹)", data: trend.map((r) => Math.round((r.sales_paise || 0) / 100)), borderColor: "#287A55", backgroundColor: "rgba(40, 122, 85, 0.10)", borderWidth: 2, fill: true, tension: 0.3 }],
+          datasets: [{ label: "Daily Sales (₹)", data: trend.map((r) => Math.round((r.sales_paise || 0) / 100)), borderColor: "#315B2A", backgroundColor: "rgba(49, 91, 42, 0.12)", borderWidth: 2, fill: true, tension: 0.3 }],
         },
         options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { y: { beginAtZero: true } } },
       });
 
       const dist = data.stock_distribution || [];
-      const colorMap = { green: "#287A55", orange: "#D99A36", red: "#C94C4C", blue: "#5684B8", grey: "#9CA3AF" };
       state.charts.donut = new Chart($("#home-stock-donut"), {
         type: "doughnut",
         data: {
           labels: dist.map((d) => `${d.status} (${d.count})`),
-          datasets: [{ data: dist.map((d) => d.count), backgroundColor: dist.map((d) => colorMap[d.tone] || "#287A55"), borderWidth: 2, borderColor: "#fff" }],
+          datasets: [{ data: dist.map((d) => d.count), backgroundColor: dist.map((d) => THEME_DONUT_COLORS[d.tone] || "#315B2A"), borderWidth: 2, borderColor: "#F8F7EF" }],
         },
         options: { responsive: true, maintainAspectRatio: false, cutout: "66%", plugins: { legend: { position: "right" } } },
       });
@@ -799,7 +859,7 @@ async function renderHome() {
         type: "bar",
         data: {
           labels: topSelling.map((t) => t.product_name),
-          datasets: [{ label: "Sales Revenue (₹)", data: topSelling.map((t) => Math.round((t.sales_paise || 0) / 100)), backgroundColor: "#287A55", borderRadius: 4 }],
+          datasets: [{ label: "Sales Revenue (₹)", data: topSelling.map((t) => Math.round((t.sales_paise || 0) / 100)), backgroundColor: "#315B2A", borderRadius: 4 }],
         },
         options: { indexAxis: "y", responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { x: { beginAtZero: true } } },
       });
@@ -971,6 +1031,42 @@ async function renderInventory() {
     state.inventoryCache = data;
     const allProducts = data.products || [];
     const categories = Array.from(new Set(allProducts.map((p) => p.category || "Grocery"))).sort();
+    const attentionProducts = allProducts.filter(
+      (p) => p.status === "Running Low" || p.status === "Out of Stock" || p.status === "Near Expiry" || p.near_expiry_qty > 0
+    );
+    const attentionCarouselHtml = attentionProducts.length
+      ? renderHorizontalCarousel({
+          id: "inv-attention-carousel",
+          title: "Stock Needing Attention",
+          subtitle: "Low stock and near-expiry products from your live inventory",
+          compact: true,
+          items: attentionProducts.slice(0, 12),
+          renderItem: (p) => {
+            const avail = Number(p.stock_available || 0);
+            const target = Math.max(1, Number(p.min_stock_to_keep || 10) * 2);
+            const pct = Math.min(100, Math.round((avail / target) * 100));
+            const meterClass = p.status === "Out of Stock" || pct < 30 ? "low" : p.status === "Running Low" || pct < 65 ? "warn" : "";
+            return `
+              <div class="sm-carousel-card inv-focus-card" data-sp-id="${p.shop_product_id}" style="cursor:pointer">
+                <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:6px">
+                  <div style="font-weight:800;color:#263D20;font-size:13.5px">${esc(p.product_name)}</div>
+                  ${statusPill(p.status, p.status_tone)}
+                </div>
+                <div style="display:grid;gap:4px">
+                  <div style="display:flex;justify-content:space-between;font-size:12px;color:#64734D">
+                    <span>Avail: <strong class="num">${esc(formatQty(avail, p.unit))}</strong></span>
+                    <span>Min: <strong class="num">${esc(formatQty(p.min_stock_to_keep, p.unit))}</strong></span>
+                  </div>
+                  <div class="sm-stock-meter"><div class="sm-stock-fill ${meterClass}" style="width:${pct}%"></div></div>
+                </div>
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
+                  <span style="font-size:12px;font-weight:700;color:#263D20" class="num">${esc(formatINR(p.selling_price, { isPaise: false, decimals: 0 }))}</span>
+                  <button type="button" class="btn soft-green sm inv-carousel-adj" data-sp-id="${p.shop_product_id}">+ Restock</button>
+                </div>
+              </div>`;
+          },
+        })
+      : "";
     const pageSize = 10;
 
     $("#view-root").innerHTML = `
@@ -1002,6 +1098,13 @@ async function renderInventory() {
         <div class="card"><div class="card-title"><span>Inventory Distribution</span></div><div class="chart-box"><canvas id="inv-dist-chart"></canvas></div></div>
         <div class="card"><div class="card-title"><span>Product-Wise Stock Comparison</span></div><div class="chart-box"><canvas id="inv-bar-chart"></canvas></div></div>
       </section>
+
+      ${attentionCarouselHtml}
+
+      <div class="sm-chip-row" id="inv-cat-chips" aria-label="Quick category filter">
+        <button type="button" class="sm-chip ${!state.inventoryCategory ? "active" : ""}" data-cat="">All Categories</button>
+        ${categories.map((c) => `<button type="button" class="sm-chip ${state.inventoryCategory === c ? "active" : ""}" data-cat="${esc(c)}">${esc(c)}</button>`).join("")}
+      </div>
 
       <section class="card">
         <div class="card-title" style="gap:12px">
@@ -1171,7 +1274,30 @@ async function renderInventory() {
       window.location.href = `/shops/${state.shop.shop_id}/kirana/inventory.csv`;
     });
     $("#inv-search").addEventListener("input", (e) => { state.inventorySearch = e.target.value; state.inventoryPage = 1; drawTable(); });
-    $("#inv-cat-filter").addEventListener("change", (e) => { state.inventoryCategory = e.target.value; state.inventoryPage = 1; drawTable(); });
+    $("#inv-cat-filter").addEventListener("change", (e) => {
+      state.inventoryCategory = e.target.value;
+      state.inventoryPage = 1;
+      $$("#inv-cat-chips .sm-chip").forEach((ch) => ch.classList.toggle("active", ch.dataset.cat === state.inventoryCategory));
+      drawTable();
+    });
+    $$("#inv-cat-chips .sm-chip").forEach((chip) =>
+      chip.addEventListener("click", () => {
+        state.inventoryCategory = chip.dataset.cat;
+        state.inventoryPage = 1;
+        $("#inv-cat-filter").value = state.inventoryCategory;
+        $$("#inv-cat-chips .sm-chip").forEach((ch) => ch.classList.toggle("active", ch === chip));
+        drawTable();
+      })
+    );
+    $$(".inv-focus-card").forEach((card) =>
+      card.addEventListener("click", () => openProductDetailModal(Number(card.dataset.spId)))
+    );
+    $$(".inv-carousel-adj").forEach((btn) =>
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        openStockOperationModal("add", Number(btn.dataset.spId));
+      })
+    );
     $("#inv-exp-filter").addEventListener("change", (e) => { state.inventoryExpiryFilter = e.target.value; state.inventoryPage = 1; drawTable(); });
     $("#inv-price-filter").addEventListener("input", (e) => { state.inventoryMaxPrice = e.target.value; state.inventoryPage = 1; drawTable(); });
     $$("#inv-tabs .tab-btn").forEach((btn) =>
@@ -1185,16 +1311,15 @@ async function renderInventory() {
 
     if (window.Chart) {
       const dist = data.distribution || [];
-      const colorMap = { green: "#287A55", orange: "#D99A36", red: "#C94C4C", blue: "#5684B8", grey: "#9CA3AF" };
       state.charts.invDonut = new Chart($("#inv-dist-chart"), {
         type: "doughnut",
-        data: { labels: dist.map((d) => `${d.status} (${d.count})`), datasets: [{ data: dist.map((d) => d.count), backgroundColor: dist.map((d) => colorMap[d.tone] || "#287A55"), borderWidth: 2, borderColor: "#fff" }] },
+        data: { labels: dist.map((d) => `${d.status} (${d.count})`), datasets: [{ data: dist.map((d) => d.count), backgroundColor: dist.map((d) => THEME_DONUT_COLORS[d.tone] || "#315B2A"), borderWidth: 2, borderColor: "#F8F7EF" }] },
         options: { responsive: true, maintainAspectRatio: false, cutout: "64%", plugins: { legend: { position: "right" } } },
       });
       const sample = allProducts.slice(0, 8);
       state.charts.invBar = new Chart($("#inv-bar-chart"), {
         type: "bar",
-        data: { labels: sample.map((p) => p.product_name), datasets: [{ label: "Stock Available", data: sample.map((p) => p.stock_available), backgroundColor: "#287A55", borderRadius: 4 }, { label: "Min. Stock to Keep", data: sample.map((p) => p.min_stock_to_keep), backgroundColor: "#DCE9DF", borderRadius: 4 }] },
+        data: { labels: sample.map((p) => p.product_name), datasets: [{ label: "Stock Available", data: sample.map((p) => p.stock_available), backgroundColor: "#315B2A", borderRadius: 4 }, { label: "Min. Stock to Keep", data: sample.map((p) => p.min_stock_to_keep), backgroundColor: "#A7B39A", borderRadius: 4 }] },
         options: { responsive: true, maintainAspectRatio: false, scales: { y: { beginAtZero: true } } },
       });
     }
@@ -1215,11 +1340,45 @@ async function renderPredictions() {
     const restock = data.restock_recommendations || [];
     const lowDemand = data.low_demand_products || [];
     const fq = data.forecast_quality || {};
+    const forecastCarouselHtml = (restock.length || movers.length)
+      ? renderHorizontalCarousel({
+          id: "pred-highlights-carousel",
+          title: `Expected Demand & Restock Highlights (${state.predictionHorizon}d)`,
+          subtitle: "Quick summary of products with upcoming demand changes",
+          compact: true,
+          items: (restock.length ? restock : movers).slice(0, 10),
+          renderItem: (item, idx) => {
+            const isRestock = item.recommended_buy != null;
+            const cur = Number(item.current_stock ?? 0);
+            const expD = Math.max(1, Number(item.expected_demand ?? 1));
+            const pct = Math.min(100, Math.round((cur / expD) * 100));
+            return `
+              <div class="sm-carousel-card">
+                <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:6px">
+                  <div style="font-weight:800;color:#263D20;font-size:13.5px">${esc(item.product_name)}</div>
+                  <span class="pill ${isRestock ? "orange" : item.direction === "up" ? "green" : "red"}">${isRestock ? `Buy ${formatQty(item.recommended_buy, item.unit)}` : `${item.change_pct >= 0 ? "+" : ""}${item.change_pct}%`}</span>
+                </div>
+                <div style="font-size:12px;color:#64734D">
+                  Expected demand: <strong class="num">${esc(formatQty(item.expected_demand, item.unit))}</strong>
+                </div>
+                ${
+                  isRestock
+                    ? `<div class="sm-stock-meter"><div class="sm-stock-fill ${pct < 35 ? "low" : "warn"}" style="width:${pct}%"></div></div>
+                       <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
+                         <span style="font-size:11.5px;color:#64734D">Stock: ${esc(formatQty(cur, item.unit))}</span>
+                         <button type="button" class="btn sm go-buy-btn" data-idx="${idx}">Order</button>
+                       </div>`
+                    : `<div style="font-size:12px;color:#64734D">${item.direction === "up" ? "Rising sales trend" : "Softening demand"}</div>`
+                }
+              </div>`;
+          },
+        })
+      : "";
 
     $("#view-root").innerHTML = `
       <div class="page-header">
         <div>
-          <h1>Smart Demand Predictions</h1>
+          <h1>Demand Forecast</h1>
           <div class="page-sub">Know what will sell more and when to restock using historical sales and inventory signals.</div>
         </div>
         <div class="header-actions">
@@ -1256,6 +1415,8 @@ async function renderPredictions() {
         </div>
       </section>
 
+      ${forecastCarouselHtml}
+
       <section class="card">
         <div class="card-title"><span>Restock Recommendations</span><span class="pill orange">${restock.length} items need attention</span></div>
         <div class="table-wrap">
@@ -1278,8 +1439,8 @@ async function renderPredictions() {
       </section>
     `;
 
-    $$("#pred-horizon-tabs .tab-btn").forEach((b) => b.addEventListener("click", () => { state.predictionHorizon = Number(b.dataset.horizon); renderPredictions(); }));
-    $$("#pred-grain-tabs .tab-btn").forEach((b) => b.addEventListener("click", () => { state.predictionGrain = b.dataset.grain; renderPredictions(); }));
+    $$("#pred-horizon-tabs .tab-btn").forEach((b) => b.addEventListener("click", async () => { state.predictionHorizon = Number(b.dataset.horizon); await renderPredictions(); enhanceViewMotion($("#view-root")); }));
+    $$("#pred-grain-tabs .tab-btn").forEach((b) => b.addEventListener("click", async () => { state.predictionGrain = b.dataset.grain; await renderPredictions(); enhanceViewMotion($("#view-root")); }));
     $$(".go-buy-btn").forEach((b) =>
       b.addEventListener("click", () => {
         const item = restock[Number(b.dataset.idx)];
@@ -1297,12 +1458,12 @@ async function renderPredictions() {
     if (window.Chart) {
       const tl = data.timeline || [];
       const datasets = [
-        { label: "Past Sales (units)", data: tl.map((t) => t.past_sales), borderColor: "#737C75", borderWidth: 1.75, tension: 0.25 },
-        { label: "Expected Sales (units)", data: tl.map((t) => t.expected_sales), borderColor: "#287A55", borderWidth: 2, borderDash: [5, 5], backgroundColor: "rgba(40, 122, 85, 0.10)", fill: true, tension: 0.25 },
+        { label: "Past Sales (units)", data: tl.map((t) => t.past_sales), borderColor: "#64734D", borderWidth: 1.75, tension: 0.25 },
+        { label: "Expected Sales (units)", data: tl.map((t) => t.expected_sales), borderColor: "#315B2A", borderWidth: 2, borderDash: [5, 5], backgroundColor: "rgba(49, 91, 42, 0.12)", fill: true, tension: 0.25 },
       ];
       if (tl.some((t) => t.expected_high != null)) {
-        datasets.push({ label: "Expected Upper Range", data: tl.map((t) => t.expected_high), borderColor: "rgba(40, 122, 85, 0.35)", borderWidth: 1, borderDash: [2, 3], pointRadius: 0, tension: 0.25 });
-        datasets.push({ label: "Expected Lower Range", data: tl.map((t) => t.expected_low), borderColor: "rgba(40, 122, 85, 0.35)", borderWidth: 1, borderDash: [2, 3], pointRadius: 0, tension: 0.25 });
+        datasets.push({ label: "Expected Upper Range", data: tl.map((t) => t.expected_high), borderColor: "rgba(100, 115, 77, 0.42)", borderWidth: 1, borderDash: [2, 3], pointRadius: 0, tension: 0.25 });
+        datasets.push({ label: "Expected Lower Range", data: tl.map((t) => t.expected_low), borderColor: "rgba(100, 115, 77, 0.42)", borderWidth: 1, borderDash: [2, 3], pointRadius: 0, tension: 0.25 });
       }
       state.charts.predLine = new Chart($("#pred-timeline-chart"), {
         type: "line",
@@ -1312,7 +1473,7 @@ async function renderPredictions() {
       const comp = (restock.length ? restock : data.all_products || []).slice(0, 8);
       state.charts.predBar = new Chart($("#pred-shortage-chart"), {
         type: "bar",
-        data: { labels: comp.map((c) => c.product_name), datasets: [{ label: "Current Stock", data: comp.map((c) => c.current_stock), backgroundColor: "#287A55", borderRadius: 4 }, { label: `Expected Demand (${state.predictionHorizon}d)`, data: comp.map((c) => c.expected_demand), backgroundColor: "#D99A36", borderRadius: 4 }] },
+        data: { labels: comp.map((c) => c.product_name), datasets: [{ label: "Current Stock", data: comp.map((c) => c.current_stock), backgroundColor: "#315B2A", borderRadius: 4 }, { label: `Expected Demand (${state.predictionHorizon}d)`, data: comp.map((c) => c.expected_demand), backgroundColor: "#B88435", borderRadius: 4 }] },
         options: { responsive: true, maintainAspectRatio: false, scales: { y: { beginAtZero: true } } },
       });
     }
@@ -1566,6 +1727,25 @@ async function renderBuyStock() {
     const savedSuppliers = data.saved_suppliers || [];
     const pendingCount = (counts.draft ?? 0) + (counts.pending ?? 0);
     const awaitingDelivCount = (counts.confirmed ?? 0) + (counts.dispatched ?? 0) + (counts.partially_received ?? 0);
+    const suggestedCarouselHtml = suggested.length
+      ? renderHorizontalCarousel({
+          id: "buy-suggested-carousel",
+          title: "Priority Restock Queue",
+          subtitle: "Recommended supplier orders based on lead demand and safety stock",
+          compact: true,
+          items: suggested.slice(0, 10),
+          renderItem: (s, idx) => `
+            <div class="sm-carousel-card">
+              <div style="font-weight:800;color:#263D20;font-size:13.5px">${esc(s.product_name)}</div>
+              <div style="font-size:12px;color:#64734D">${esc(s.best_supplier || "Local Wholesale")} · ${s.lead_time_days <= 1 ? "Same / Next day" : `${s.lead_time_days}d lead`}</div>
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
+                <span class="pill green">${esc(formatQty(s.required_quantity, s.unit))}</span>
+                <strong class="num" style="color:#263D20">${esc(formatINR(s.estimated_cost_paise))}</strong>
+              </div>
+              <button type="button" class="btn sm order-suggested-btn" data-idx="${idx}" style="width:100%">Create PO</button>
+            </div>`,
+        })
+      : "";
 
     const savingsHtml =
       data.total_estimated_savings_paise > 0
@@ -1652,6 +1832,7 @@ async function renderBuyStock() {
       </section>
 
       ${savingsHtml}
+      ${suggestedCarouselHtml}
       <section class="card">
         <div class="card-title"><div class="tabs" id="buy-tabs">
           <button type="button" class="tab-btn ${state.buyTab === "suggested" ? "active" : ""}" data-tab="suggested">Suggested Purchases (${suggested.length})</button>
@@ -1668,8 +1849,8 @@ async function renderBuyStock() {
     $("#buy-manual-po-empty")?.addEventListener("click", () => openCreatePurchaseOrderModal(null, data));
     $("#add-supplier-btn")?.addEventListener("click", () => openSupplierModal(null));
     $$(".edit-sup-btn").forEach((b) => b.addEventListener("click", () => openSupplierModal(savedSuppliers[Number(b.dataset.idx)])));
-    $$("#buy-tabs .tab-btn").forEach((b) => b.addEventListener("click", () => { state.buyTab = b.dataset.tab; renderBuyStock(); }));
-    $$("#po-status-tabs .tab-btn").forEach((b) => b.addEventListener("click", () => { state.buyStatusFilter = b.dataset.status; renderBuyStock(); }));
+    $$("#buy-tabs .tab-btn").forEach((b) => b.addEventListener("click", async () => { state.buyTab = b.dataset.tab; await renderBuyStock(); enhanceViewMotion($("#view-root")); }));
+    $$("#po-status-tabs .tab-btn").forEach((b) => b.addEventListener("click", async () => { state.buyStatusFilter = b.dataset.status; await renderBuyStock(); enhanceViewMotion($("#view-root")); }));
     $$(".order-suggested-btn").forEach((b) => b.addEventListener("click", () => openCreatePurchaseOrderModal(suggested[Number(b.dataset.idx)], data)));
     $$(".po-recv-modal-btn").forEach((b) =>
       b.addEventListener("click", () => {
@@ -1983,6 +2164,27 @@ async function renderNearby() {
           </div>
         </section>
 
+        ${
+          groupedShops.length
+            ? renderHorizontalCarousel({
+                id: "nearby-shops-carousel",
+                title: "Nearby Shops With Extra Stock",
+                subtitle: "Click any shop card to focus it on the map",
+                compact: true,
+                items: groupedShops,
+                renderItem: (sg) => `
+                  <div class="sm-carousel-card nearby-quick-shop" data-donor-id="${sg.donor_shop_id}" style="cursor:pointer">
+                    <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:6px">
+                      <div style="font-weight:800;color:#263D20;font-size:13.5px">${esc(sg.donor_shop_name)}</div>
+                      <span class="pill green">${sg.items.length} SKU</span>
+                    </div>
+                    <div style="font-size:12px;color:#64734D">${esc(sg.distance_km)} km · ${esc(sg.city)}${sg.eta_minutes ? ` · ~${esc(sg.eta_minutes)}m` : ""}</div>
+                    <div style="font-size:12px;color:#263D20;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${sg.items.map((it) => esc(it.product_name)).slice(0, 2).join(", ")}</div>
+                  </div>`,
+              })
+            : ""
+        }
+
         <section class="nearby-split">
           <div class="nearby-list" id="nearby-list">
             ${
@@ -2144,6 +2346,17 @@ async function renderNearby() {
       $("#nearby-fit-btn")?.addEventListener("click", () => state.mapCtx?.fitCoordinates(coords));
       $("#nearby-me-btn")?.addEventListener("click", () => state.mapCtx?.map.easeTo({ center, zoom: 12.6 }));
       $("#nearby-north-btn")?.addEventListener("click", () => state.mapCtx?.resetOrientation());
+      $$(".nearby-quick-shop").forEach((c) =>
+        c.addEventListener("click", () => {
+          $$(".nearby-quick-shop").forEach((x) => x.classList.remove("is-selected"));
+          c.classList.add("is-selected");
+          const donorId = Number(c.dataset.donorId);
+          const sg = groupedShops.find((g) => Number(g.donor_shop_id) === donorId);
+          if (sg?.latitude && sg?.longitude) {
+            state.mapCtx?.map.easeTo({ center: [Number(sg.longitude), Number(sg.latitude)], zoom: 13.4 });
+          }
+        })
+      );
     }
   } catch (err) {
     if (err.message !== "Session expired") renderErrorCard(err.message, renderNearby);
@@ -2337,16 +2550,25 @@ async function renderOrders() {
 
     const cardsHtml = items.length
       ? items.map((card) => `
-      <article class="order-card">
+      <article class="order-card sm-expand-card" data-expand-card>
         <div class="order-head">
           <div>
             <div style="font-weight:700;font-size:15.5px">${esc(card.buyer_shop_name || card.other_shop_name)} ← ${esc(card.seller_shop_name || "Supplier")}</div>
             <div style="font-size:13.5px;margin-top:2px"><strong>${esc(card.product_name)}</strong> · Req: <span class="num">${esc(formatQty(card.quantity, card.unit))}</span>${card.approved_quantity ? ` · Approved: <span class="num">${esc(formatQty(card.approved_quantity, card.unit))}</span>` : ""}${card.unit_price ? ` · ₹${esc(card.unit_price)}/${esc(card.unit)}` : ""}${card.total_paise ? ` · Total <strong class="num">${esc(formatINR(card.total_paise))}</strong>` : ""}</div>
             <div style="font-size:12px;color:var(--muted);margin-top:3px">Order #${card.transaction_id} · ${esc(card.created_at)}${card.eta ? ` · ETA: ${esc(card.eta)}` : ""}${card.delivery_preference ? ` · ${esc(card.delivery_preference)}` : ""}</div>
-            ${card.expected_earnings_paise != null ? `<div style="font-size:12px;color:var(--green-dark);margin-top:3px">Expected Earnings: <strong>${esc(formatINR(card.expected_earnings_paise))}</strong>${card.remaining_stock_after_transfer != null ? ` · Stock left after transfer: <strong>${esc(formatQty(card.remaining_stock_after_transfer, card.unit))}</strong>` : ""}</div>` : ""}
           </div>
-          ${statusPill(card.status_label, card.status_label === "Completed" || card.status_label === "Delivered" ? "green" : card.status_label === "Cancelled" || card.status_label === "Rejected" ? "red" : "orange")}
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+            ${card.expected_earnings_paise != null ? `<button type="button" class="sm-expand-btn" data-expand-toggle aria-expanded="false">Summary ▾</button>` : ""}
+            ${statusPill(card.status_label, card.status_label === "Completed" || card.status_label === "Delivered" ? "green" : card.status_label === "Cancelled" || card.status_label === "Rejected" ? "red" : "orange")}
+          </div>
         </div>
+        ${
+          card.expected_earnings_paise != null
+            ? `<div class="sm-expand-panel" data-expand-panel hidden>
+                <div>Expected Earnings: <strong class="num">${esc(formatINR(card.expected_earnings_paise))}</strong>${card.remaining_stock_after_transfer != null ? ` · Stock left after transfer: <strong class="num">${esc(formatQty(card.remaining_stock_after_transfer, card.unit))}</strong>` : ""}</div>
+              </div>`
+            : ""
+        }
         <div class="timeline">${(card.timeline || []).map((step, idx) => `${idx > 0 ? `<span class="step-line"></span>` : ""}<span class="step-node ${step.done ? "done" : ""}"><span class="step-dot"></span><span>${esc(step.label)}</span></span>`).join("")}</div>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
           ${card.needs_my_approval ? `<button type="button" class="btn sm order-act-btn" data-tx="${card.transaction_id}" data-ver="${card.version}" data-act="accept">Approve &amp; Reserve</button>${card.can_counter ? `<button type="button" class="btn secondary sm order-counter-btn" data-tx="${card.transaction_id}">Modify / Counter</button>` : ""}<button type="button" class="btn danger sm order-reject-btn" data-tx="${card.transaction_id}">Reject</button>` : ""}
@@ -2380,7 +2602,7 @@ async function renderOrders() {
     `;
 
     $("#orders-find-nearby").addEventListener("click", () => navigate("nearby"));
-    $$("#orders-tabs .tab-btn").forEach((b) => b.addEventListener("click", () => { state.ordersTab = b.dataset.tab; renderOrders(); }));
+    $$("#orders-tabs .tab-btn").forEach((b) => b.addEventListener("click", async () => { state.ordersTab = b.dataset.tab; await renderOrders(); enhanceViewMotion($("#view-root")); }));
     $$(".order-detail-btn").forEach((b) => b.addEventListener("click", () => openOrderDetailModal(b.dataset.tx)));
     $$(".order-counter-btn").forEach((b) => b.addEventListener("click", () => {
       const card = items.find((c) => String(c.transaction_id) === String(b.dataset.tx));
@@ -2554,27 +2776,27 @@ async function renderFinances() {
     $("#fin-tx-search").addEventListener("input", (e) => { state.financeTxQuery = e.target.value; drawTxTable(); });
     $("#fin-tx-cat").addEventListener("change", (e) => { state.financeTxCategory = e.target.value; drawTxTable(); });
 
-    $$("#fin-range-tabs .tab-btn").forEach((b) => b.addEventListener("click", () => { state.financeRange = b.dataset.range; renderFinances(); }));
-    $("#fin-apply-custom")?.addEventListener("click", () => { state.financeStart = $("#fin-start").value; state.financeEnd = $("#fin-end").value; renderFinances(); });
+    $$("#fin-range-tabs .tab-btn").forEach((b) => b.addEventListener("click", async () => { state.financeRange = b.dataset.range; await renderFinances(); enhanceViewMotion($("#view-root")); }));
+    $("#fin-apply-custom")?.addEventListener("click", async () => { state.financeStart = $("#fin-start").value; state.financeEnd = $("#fin-end").value; await renderFinances(); enhanceViewMotion($("#view-root")); });
 
     if (window.Chart) {
       const charts = data.charts || {};
       const ive = charts.income_vs_expenses || [];
       state.charts.finIve = new Chart($("#fin-ive-chart"), {
         type: "bar",
-        data: { labels: ive.map((r) => r.label), datasets: [{ label: "Income (₹)", data: ive.map((r) => Math.round((r.income_paise || 0) / 100)), backgroundColor: "#287A55", borderRadius: 4 }, { label: "Expenses (₹)", data: ive.map((r) => Math.round((r.expenses_paise || 0) / 100)), backgroundColor: "#C94C4C", borderRadius: 4 }] },
+        data: { labels: ive.map((r) => r.label), datasets: [{ label: "Income (₹)", data: ive.map((r) => Math.round((r.income_paise || 0) / 100)), backgroundColor: "#315B2A", borderRadius: 4 }, { label: "Expenses (₹)", data: ive.map((r) => Math.round((r.expenses_paise || 0) / 100)), backgroundColor: "#B44D44", borderRadius: 4 }] },
         options: { responsive: true, maintainAspectRatio: false, scales: { y: { beginAtZero: true } } },
       });
       const exp = (charts.expense_breakdown || []).filter((e) => e.amount_paise > 0);
       state.charts.finExp = new Chart($("#fin-exp-donut"), {
         type: "doughnut",
-        data: { labels: exp.length ? exp.map((e) => e.label) : ["No expenses recorded"], datasets: [{ data: exp.length ? exp.map((e) => Math.round(e.amount_paise / 100)) : [1], backgroundColor: exp.length ? ["#287A55", "#D99A36", "#C94C4C"] : ["#E5E9E5"] }] },
+        data: { labels: exp.length ? exp.map((e) => e.label) : ["No expenses recorded"], datasets: [{ data: exp.length ? exp.map((e) => Math.round(e.amount_paise / 100)) : [1], backgroundColor: exp.length ? ["#315B2A", "#64734D", "#B88435", "#B44D44"] : ["#E9E2CF"], borderColor: "#F8F7EF" }] },
         options: { responsive: true, maintainAspectRatio: false, cutout: "64%" },
       });
       const daily = charts.daily_sales_and_profit || [];
       state.charts.finDaily = new Chart($("#fin-daily-chart"), {
         type: "line",
-        data: { labels: daily.map((d) => d.date.slice(5)), datasets: [{ label: "Daily Sales (₹)", data: daily.map((d) => Math.round((d.sales_paise || 0) / 100)), borderColor: "#287A55", borderWidth: 2, tension: 0.25 }, { label: "Estimated Gross Profit (₹)", data: daily.map((d) => Math.round((d.estimated_profit_paise || 0) / 100)), borderColor: "#5684B8", borderWidth: 1.75, tension: 0.25 }] },
+        data: { labels: daily.map((d) => d.date.slice(5)), datasets: [{ label: "Daily Sales (₹)", data: daily.map((d) => Math.round((d.sales_paise || 0) / 100)), borderColor: "#315B2A", borderWidth: 2, tension: 0.25 }, { label: "Estimated Gross Profit (₹)", data: daily.map((d) => Math.round((d.estimated_profit_paise || 0) / 100)), borderColor: "#64734D", borderWidth: 1.75, tension: 0.25 }] },
         options: { responsive: true, maintainAspectRatio: false, scales: { y: { beginAtZero: true } } },
       });
     }
@@ -2678,7 +2900,30 @@ async function renderInsights() {
           </tbody></table></div>
           ${(prod.lowest_selling || []).length ? `<div style="margin-top:10px;font-size:12px;color:var(--muted)"><strong>Slowest movers:</strong> ${prod.lowest_selling.map((p) => `${esc(p.product_name)} (${p.quantity_sold})`).join(", ")}</div>` : ""}
         </div>
-      </section>` : ""}
+      </section>
+      ${
+        (prod.top_selling || []).length
+          ? renderHorizontalCarousel({
+              id: "an-top-carousel",
+              title: "Top Performing Product Highlights",
+              subtitle: `Revenue and margin summary over the last ${days} days`,
+              compact: true,
+              items: prod.top_selling,
+              renderItem: (p, i) => `
+                <div class="sm-carousel-card">
+                  <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
+                    <span class="pill green">#${i + 1}</span>
+                    ${p.margin_pct != null ? `<span class="num" style="font-size:12px;font-weight:700;color:#64734D">${p.margin_pct}% margin</span>` : ""}
+                  </div>
+                  <div style="font-weight:800;color:#263D20;font-size:14px">${esc(p.product_name)}</div>
+                  <div style="display:flex;justify-content:space-between;font-size:12.5px">
+                    <span style="color:#64734D">${esc(formatQty(p.quantity_sold, p.unit))}</span>
+                    <strong class="num" style="color:#315B2A">${esc(formatINR(p.revenue_paise))}</strong>
+                  </div>
+                </div>`,
+            })
+          : ""
+      }` : ""}
 
       ${tab === "overview" || tab === "demand" || tab === "supply" ? `
       <section class="grid-even">
@@ -2733,14 +2978,15 @@ async function renderInsights() {
           <a class="btn soft-green" href="/dashboard/analytics">Detailed Business Analytics</a>
           <a class="btn soft-green" href="/dashboard/simulation">Digital Twin Simulator</a>
         </div>
-      </section>` : ""}
+      </section>
+      <div id="an-adaption-panel"></div>` : ""}
     `;
 
     $$("#an-days-tabs .tab-btn").forEach((b) =>
-      b.addEventListener("click", () => { state.analyticsDays = Number(b.dataset.days); renderInsights(); })
+      b.addEventListener("click", async () => { state.analyticsDays = Number(b.dataset.days); await renderInsights(); enhanceViewMotion($("#view-root")); })
     );
     $$("#an-sec-tabs .tab-btn").forEach((b) =>
-      b.addEventListener("click", () => { state.analyticsTab = b.dataset.sec; renderInsights(); })
+      b.addEventListener("click", async () => { state.analyticsTab = b.dataset.sec; await renderInsights(); enhanceViewMotion($("#view-root")); })
     );
 
     if (window.Chart && $("#an-prod-chart")) {
@@ -2750,12 +2996,16 @@ async function renderInsights() {
         data: {
           labels: top.map((p) => p.product_name),
           datasets: [
-            { label: "Revenue (₹)", data: top.map((p) => Math.round((p.revenue_paise || 0) / 100)), backgroundColor: "#287A55", borderRadius: 4 },
-            { label: "Gross Profit (₹)", data: top.map((p) => Math.round((p.gross_profit_paise || 0) / 100)), backgroundColor: "#8FA89B", borderRadius: 4 },
+            { label: "Revenue (₹)", data: top.map((p) => Math.round((p.revenue_paise || 0) / 100)), backgroundColor: "#315B2A", borderRadius: 4 },
+            { label: "Gross Profit (₹)", data: top.map((p) => Math.round((p.gross_profit_paise || 0) / 100)), backgroundColor: "#A7B39A", borderRadius: 4 },
           ],
         },
         options: { responsive: true, maintainAspectRatio: false, scales: { y: { beginAtZero: true } } },
       });
+    }
+    const adpRoot = $("#an-adaption-panel");
+    if (adpRoot) {
+      renderAdaptionOptimizationPanel({ container: adpRoot, shopId: id, apiFetch, showToast });
     }
   } catch (err) {
     if (err.message !== "Session expired") renderErrorCard(err.message, renderInsights);
@@ -2897,6 +3147,98 @@ function updateNotificationBell(alerts) {
   pop.innerHTML = `<div style="font-weight:700;margin-bottom:8px">Shop Notifications (${alerts.length})</div><div class="list-stack">${alerts.slice(0, 5).map((a) => `<div style="font-size:13px;padding:8px;background:var(--orange-soft);border-radius:8px"><strong>${esc(a.product_name || "Stock Alert")}</strong><div style="color:var(--muted)">${esc(a.message)}</div></div>`).join("")}</div>`;
 }
 
+let introControlsBound = false;
+
+function playPostLoginIntro() {
+  const overlay = $("#intro-overlay");
+  const video = $("#intro-video");
+  const skipBtn = $("#intro-skip-btn");
+  const playBtn = $("#intro-play-btn");
+  const continueBtn = $("#intro-continue-btn");
+  const fallback = $("#intro-fallback");
+  const fallbackMsg = $("#intro-fallback-msg");
+  if (!overlay) return;
+
+  if (!video) {
+    overlay.hidden = true;
+    return;
+  }
+
+  let dismissed = false;
+  let maxTimer = null;
+
+  const dismissIntro = (immediate = false) => {
+    if (dismissed) return;
+    dismissed = true;
+    if (maxTimer) {
+      clearTimeout(maxTimer);
+      maxTimer = null;
+    }
+    const finishHide = () => {
+      try { video.pause(); } catch {}
+      overlay.hidden = true;
+      overlay.classList.remove("is-fading");
+    };
+    if (immediate) {
+      finishHide();
+      return;
+    }
+    overlay.classList.add("is-fading");
+    setTimeout(finishHide, 520);
+  };
+
+  if (!introControlsBound) {
+    introControlsBound = true;
+    skipBtn?.addEventListener("click", () => overlay._dismissIntro?.(false));
+    continueBtn?.addEventListener("click", () => overlay._dismissIntro?.(false));
+    playBtn?.addEventListener("click", async () => {
+      if (fallback) fallback.hidden = true;
+      try {
+        video.muted = true;
+        await video.play();
+      } catch {
+        overlay._dismissIntro?.(false);
+      }
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && !overlay.hidden) overlay._dismissIntro?.(false);
+    });
+  }
+
+  overlay._dismissIntro = dismissIntro;
+  if (fallback) fallback.hidden = true;
+  overlay.classList.remove("is-fading");
+  overlay.hidden = false;
+
+  video.muted = true;
+  video.controls = false;
+  try { video.currentTime = 0; } catch {}
+
+  video.onended = () => dismissIntro(false);
+  video.onerror = () => {
+    if (dismissed) return;
+    if (fallback) fallback.hidden = false;
+    if (fallbackMsg) fallbackMsg.textContent = "Intro video unavailable — continuing to StockMesh.";
+    setTimeout(() => dismissIntro(false), 650);
+  };
+
+  // Failsafe timeout so users can never be trapped on the intro screen
+  maxTimer = setTimeout(() => dismissIntro(false), 8500);
+
+  try {
+    const playPromise = video.play();
+    if (playPromise && typeof playPromise.catch === "function") {
+      playPromise.catch(() => {
+        if (dismissed) return;
+        if (fallback) fallback.hidden = false;
+        if (fallbackMsg) fallbackMsg.textContent = "Click Play Intro or continue directly to your dashboard.";
+      });
+    }
+  } catch {
+    if (fallback) fallback.hidden = false;
+  }
+}
+
 async function init() {
   $("#toggle-api-vis").addEventListener("click", () => {
     const inp = $("#setup-api-key");
@@ -2925,6 +3267,7 @@ async function init() {
       state.expiresAt = session.expires_at;
       state.shop = session.shop;
       $("#setup-api-key").value = "";
+      playPostLoginIntro();
       showAppShell();
       navigate("home");
     } catch (err) {
@@ -2956,7 +3299,7 @@ async function init() {
       { label: "Overview Dashboard", view: "home" },
       { label: "My Inventory & Stock", view: "inventory" },
       { label: "SmartScan Camera & Barcode Entry", view: "smartscan" },
-      { label: "Demand & Forecast Predictions", view: "predictions" },
+      { label: "Demand Forecast", view: "predictions" },
       { label: "Find Stock Nearby & Profitable Transfers", view: "nearby" },
       { label: "Orders & Transfers", view: "orders" },
       { label: "Buy Stock & Suppliers", view: "buy" },
