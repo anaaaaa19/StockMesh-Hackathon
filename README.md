@@ -230,3 +230,12 @@ storage, inventory transactions, model-backed forecasts, dashboard, and CSV
 export have been exercised locally in Docker. OCR/audio use an optional media
 service; synthetic model metrics do not establish real-world forecast
 performance.
+
+## AI-Assisted Development
+
+> **Attribution:** Selected development tasks in this project were assisted using **[OxCode AI Software Engineer](https://www.oxcode.ai/)** ([Documentation](https://www.oxcode.ai/docs)). Further details are documented in [AI_TOOLS.md](./AI_TOOLS.md).
+
+Portions of this project used **OxCode AI Software Engineer** to support selected development tasks, including code analysis, implementation assistance, debugging, and workflow improvements.
+
+All AI-assisted contributions were reviewed, tested, and integrated by the development team.
+
