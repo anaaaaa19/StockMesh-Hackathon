@@ -1579,14 +1579,16 @@ def get_kirana_finances(
             "GROUP BY h.sale_date ORDER BY h.sale_date",
             (shop_id, period_start.isoformat(), period_end.isoformat()),
         ).fetchall()
+        order_day = ("DATE(ip.ordered_at)" if database.is_sqlite
+                     else "CAST(ip.ordered_at AT TIME ZONE 'UTC' AS DATE)")
         po_tx_rows = database.execute(
             connection,
-            "SELECT ip.purchase_id, ip.order_number, ip.ordered_at, ip.quantity_ordered, ip.unit_cost, "
+            f"SELECT ip.purchase_id, ip.order_number, {order_day} AS order_day, ip.quantity_ordered, ip.unit_cost, "
             "ip.delivery_charge, COALESCE(ip.lifecycle_status, ip.status) AS eff_status, "
             "ip.supplier_name, cp.standard_name AS product_name "
             "FROM incoming_purchases ip JOIN shop_products sp USING (shop_product_id) "
             "JOIN canonical_products cp USING (canonical_product_id) "
-            "WHERE ip.shop_id = ? AND substr(ip.ordered_at, 1, 10) BETWEEN ? AND ? "
+            f"WHERE ip.shop_id = ? AND {order_day} BETWEEN ? AND ? "
             "ORDER BY ip.purchase_id DESC LIMIT 40",
             (shop_id, period_start.isoformat(), period_end.isoformat()),
         ).fetchall()
@@ -1625,7 +1627,7 @@ def get_kirana_finances(
         amt = paise(Decimal(str(pr["quantity_ordered"])) * Decimal(str(pr["unit_cost"] or 0)) + Decimal(str(pr["delivery_charge"] or 0)))
         ledger_transactions.append({
             "transaction_id": pr["order_number"] or f"PO-{pr['purchase_id']}",
-            "date": str(pr["ordered_at"])[:10],
+            "date": str(pr["order_day"]),
             "description": f"{pr['product_name']} from {pr['supplier_name'] or 'Supplier'}",
             "category": "Stock Purchase",
             "payment_method": "Supplier Invoice",

@@ -271,3 +271,27 @@ def test_native_postgresql_report(tmp_path, monkeypatch):
     assert get_metric(report, "finance", "obligations").value == result["obligations_paise"]
     assert get_metric(report, "transactions", "redistributed").value == 39
     assert get_metric(report, "inventory", "on_hand", product=1001).value == 120
+
+    shop_id = result["independent_shop_approvals"][0]
+    order_day = datetime.now(UTC).date() - timedelta(days=1)
+    ordered_at = f"{order_day - timedelta(days=1)}T23:45:00-05:00"
+    with db.transaction() as connection:
+        db.execute(connection, "INSERT INTO incoming_purchases "
+                   "(shop_id,shop_product_id,order_number,quantity_ordered,ordered_at,expected_at,status) "
+                   "SELECT shop_id,shop_product_id,'utc-boundary',1,?,?,'confirmed' FROM shop_products "
+                   "WHERE shop_id=? ORDER BY shop_product_id LIMIT 1",
+                   (ordered_at, ordered_at, shop_id))
+    monkeypatch.setenv("STOCKMESH_ADMIN_TOKEN", ADMIN["X-Admin-Token"])
+    monkeypatch.setenv("STOCKMESH_PRELOAD_VISION", "false")
+    with TestClient(create_app(db)) as client:
+        issued = client.post(f"/admin/shops/{shop_id}/api-keys", headers=ADMIN)
+        assert issued.status_code == 200, issued.text
+        key = issued.json()["api_key"]
+        assert client.post("/auth/session", json={"shop_id": shop_id, "api_key": key}).status_code == 200
+        overview = client.get(f"/shops/{shop_id}/kirana/overview")
+        assert overview.status_code == 200, overview.text
+        finances = client.get(f"/shops/{shop_id}/kirana/finances",
+                              params={"range": "custom", "start": order_day, "end": order_day})
+        assert finances.status_code == 200, finances.text
+        assert any(entry["transaction_id"] == "utc-boundary" and entry["date"] == order_day.isoformat()
+                   for entry in finances.json()["transactions"])
