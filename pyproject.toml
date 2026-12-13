@@ -67,7 +67,7 @@ vision = [
 where = ["src"]
 
 [tool.setuptools.package-data]
-stockmesh = ["static/*.html", "static/*.js", "static/*.css", "static/maplibre/*", "static/chartjs/*"]
+stockmesh = ["static/*.html", "static/*.js", "static/*.css", "static/*.png", "static/*.mp4", "static/maplibre/*", "static/chartjs/*"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]
