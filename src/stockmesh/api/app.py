@@ -500,9 +500,14 @@ def create_app(database: Database | None = None) -> FastAPI:
         if len(content) > MAX_CSV_BYTES:
             raise HTTPException(status_code=413, detail="CSV file exceeds the 10 MB limit")
         result = import_sales_csv(db, shop_id, content)
-        if result.get("accepted_rows", 0) > 0:
+        accepted_rows = result.get("accepted_rows", 0)
+        synthetic_rows = result.get("synthetic_rows", 0)
+        if accepted_rows > 0 and synthetic_rows < accepted_rows:
             refresh_alerts(db, shop_id, horizons=(7, 14, 30))
             result["forecasts_refreshed"] = True
+        elif accepted_rows > 0:
+            result["forecasts_refreshed"] = False
+            result["forecast_refresh_reason"] = "Synthetic-only sales imports skip eager alert refresh."
         return result
 
     @app.post("/shops/{shop_id}/invoices/scan")

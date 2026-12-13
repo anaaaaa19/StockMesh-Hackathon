@@ -632,7 +632,7 @@ function openCsvUploadModal(kind = "sales") {
           } else {
             const errs = res.validation_errors || [];
             const syntheticCount = Number(res.synthetic_rows || 0);
-            msg.innerHTML = `<div>Accepted <strong>${esc(res.accepted_rows ?? 0)}</strong> sales rows.${syntheticCount ? ` Includes <strong>${esc(syntheticCount)}</strong> clearly labeled synthetic demo rows.` : ""}${res.rejected_rows ? ` Quarantined invalid rows: <strong>${esc(res.rejected_rows)}</strong>.` : ""}</div>`
+            msg.innerHTML = `<div>Accepted <strong>${esc(res.accepted_rows ?? 0)}</strong> sales rows.${syntheticCount ? ` Includes <strong>${esc(syntheticCount)}</strong> clearly labeled synthetic demo rows; forecasts calculate when opened.` : ""}${res.rejected_rows ? ` Quarantined invalid rows: <strong>${esc(res.rejected_rows)}</strong>.` : ""}</div>`
               + (errs.length ? `<ul style="margin:6px 0 0 18px;font-size:12px">${errs.slice(0, 6).map((e) => `<li>${esc(e)}</li>`).join("")}</ul>` : "");
           }
           msg.hidden = false;
