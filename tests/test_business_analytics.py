@@ -295,3 +295,6 @@ def test_native_postgresql_report(tmp_path, monkeypatch):
         assert finances.status_code == 200, finances.text
         assert any(entry["transaction_id"] == "utc-boundary" and entry["date"] == order_day.isoformat()
                    for entry in finances.json()["transactions"])
+        for section in ("predictions", "analytics"):
+            response = client.get(f"/shops/{shop_id}/kirana/{section}")
+            assert response.status_code == 200, response.text

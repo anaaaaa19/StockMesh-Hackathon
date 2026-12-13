@@ -816,6 +816,8 @@ def get_kirana_predictions(
         })
 
     # Compute empirical forecast accuracy vs historical actuals using persisted 7-day forecasts
+    forecast_end = ("date(f.as_of_date, '+' || f.horizon_days || ' days')" if database.is_sqlite
+                    else "(f.as_of_date + f.horizon_days)")
     with database.connection() as connection:
         eval_rows = database.execute(
             connection,
@@ -823,9 +825,9 @@ def get_kirana_predictions(
             "  (SELECT COALESCE(SUM(h.quantity_sold), 0) FROM historical_sales h "
             "   WHERE h.shop_product_id = f.shop_product_id "
             "   AND h.sale_date > f.as_of_date "
-            "   AND h.sale_date <= date(f.as_of_date, '+' || f.horizon_days || ' days')) AS actual_qty "
+            f"   AND h.sale_date <= {forecast_end}) AS actual_qty "
             "FROM forecasts f JOIN shop_products sp USING (shop_product_id) "
-            "WHERE sp.shop_id = ? AND date(f.as_of_date, '+' || f.horizon_days || ' days') <= ? "
+            f"WHERE sp.shop_id = ? AND {forecast_end} <= ? "
             "ORDER BY f.as_of_date DESC LIMIT 240",
             (shop_id, today.isoformat()),
         ).fetchall()
