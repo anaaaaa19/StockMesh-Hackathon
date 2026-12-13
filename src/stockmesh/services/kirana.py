@@ -844,34 +844,26 @@ def get_kirana_predictions(
         })
 
     # Compute empirical forecast accuracy vs historical actuals using persisted 7-day forecasts
+    forecast_end = ("date(f.as_of_date, '+' || f.horizon_days || ' days')" if database.is_sqlite
+                    else "(f.as_of_date + f.horizon_days)")
+    evaluation_filter = " AND f.shop_product_id = ?" if shop_product_id is not None else ""
+    evaluation_params = [shop_id]
+    if shop_product_id is not None:
+        evaluation_params.append(shop_product_id)
+    evaluation_params.append(today.isoformat())
     with database.connection() as connection:
-        if shop_product_id is not None:
-            eval_rows = database.execute(
-                connection,
-                "SELECT f.shop_product_id, f.as_of_date, f.horizon_days, f.predicted_demand, "
-                "  (SELECT COALESCE(SUM(h.quantity_sold), 0) FROM historical_sales h "
-                "   WHERE h.shop_product_id = f.shop_product_id "
-                "   AND h.sale_date > f.as_of_date "
-                "   AND h.sale_date <= date(f.as_of_date, '+' || f.horizon_days || ' days')) AS actual_qty "
-                "FROM forecasts f JOIN shop_products sp USING (shop_product_id) "
-                "WHERE sp.shop_id = ? AND f.shop_product_id = ? "
-                "AND date(f.as_of_date, '+' || f.horizon_days || ' days') <= ? "
-                "ORDER BY f.as_of_date DESC LIMIT 240",
-                (shop_id, shop_product_id, today.isoformat()),
-            ).fetchall()
-        else:
-            eval_rows = database.execute(
-                connection,
-                "SELECT f.shop_product_id, f.as_of_date, f.horizon_days, f.predicted_demand, "
-                "  (SELECT COALESCE(SUM(h.quantity_sold), 0) FROM historical_sales h "
-                "   WHERE h.shop_product_id = f.shop_product_id "
-                "   AND h.sale_date > f.as_of_date "
-                "   AND h.sale_date <= date(f.as_of_date, '+' || f.horizon_days || ' days')) AS actual_qty "
-                "FROM forecasts f JOIN shop_products sp USING (shop_product_id) "
-                "WHERE sp.shop_id = ? AND date(f.as_of_date, '+' || f.horizon_days || ' days') <= ? "
-                "ORDER BY f.as_of_date DESC LIMIT 240",
-                (shop_id, today.isoformat()),
-            ).fetchall()
+        eval_rows = database.execute(
+            connection,
+            "SELECT f.shop_product_id, f.as_of_date, f.horizon_days, f.predicted_demand, "
+            "  (SELECT COALESCE(SUM(h.quantity_sold), 0) FROM historical_sales h "
+            "   WHERE h.shop_product_id = f.shop_product_id "
+            "   AND h.sale_date > f.as_of_date "
+            f"   AND h.sale_date <= {forecast_end}) AS actual_qty "
+            "FROM forecasts f JOIN shop_products sp USING (shop_product_id) "
+            f"WHERE sp.shop_id = ?{evaluation_filter} AND {forecast_end} <= ? "
+            "ORDER BY f.as_of_date DESC LIMIT 240",
+            tuple(evaluation_params),
+        ).fetchall()
 
     abs_errs, sq_errs, actuals_sum, per_sp_daily_err = [], [], 0.0, defaultdict(list)
     for er in eval_rows:
