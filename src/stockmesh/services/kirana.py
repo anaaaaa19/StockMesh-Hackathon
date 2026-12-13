@@ -743,20 +743,39 @@ def get_kirana_predictions(
     *,
     horizon_days: int = 14,
     grain: str = "day",
+    shop_product_id: int | None = None,
 ) -> dict:
     if horizon_days not in (7, 14, 30):
         horizon_days = 14
     today = date.today()
     report = analyze_shop_inventory(database, shop_id, requested_horizon_days=horizon_days)
+    available_products = [
+        {
+            "shop_product_id": int(prod["shop_product_id"]),
+            "product_name": prod["product_name"],
+            "unit": prod["unit"],
+        }
+        for prod in report["products"]
+    ]
 
     with database.connection() as connection:
-        sales_rows = database.execute(
-            connection,
-            "SELECT h.shop_product_id, h.sale_date, h.quantity_sold "
-            "FROM historical_sales h JOIN shop_products sp USING (shop_product_id) "
-            "WHERE sp.shop_id = ? AND h.sale_date >= ? ORDER BY h.sale_date",
-            (shop_id, (today - timedelta(days=59)).isoformat()),
-        ).fetchall()
+        if shop_product_id is not None:
+            sales_rows = database.execute(
+                connection,
+                "SELECT h.shop_product_id, h.sale_date, h.quantity_sold "
+                "FROM historical_sales h JOIN shop_products sp USING (shop_product_id) "
+                "WHERE sp.shop_id = ? AND h.shop_product_id = ? "
+                "AND h.sale_date >= ? ORDER BY h.sale_date",
+                (shop_id, shop_product_id, (today - timedelta(days=59)).isoformat()),
+            ).fetchall()
+        else:
+            sales_rows = database.execute(
+                connection,
+                "SELECT h.shop_product_id, h.sale_date, h.quantity_sold "
+                "FROM historical_sales h JOIN shop_products sp USING (shop_product_id) "
+                "WHERE sp.shop_id = ? AND h.sale_date >= ? ORDER BY h.sale_date",
+                (shop_id, (today - timedelta(days=59)).isoformat()),
+            ).fetchall()
 
     hist_by_day = defaultdict(float)
     recent_7_by_sp = defaultdict(float)
@@ -769,7 +788,13 @@ def get_kirana_predictions(
 
     future_by_day = defaultdict(float)
     product_cards = []
-    for prod in report["products"]:
+    report_products = report["products"]
+    if shop_product_id is not None:
+        report_products = [
+            prod for prod in report_products
+            if int(prod["shop_product_id"]) == int(shop_product_id)
+        ]
+    for prod in report_products:
         sp_id = int(prod["shop_product_id"])
         for df in prod["daily_forecast"]:
             future_by_day[as_date(df["forecast_date"])] += float(df["predicted_demand"])
@@ -813,22 +838,40 @@ def get_kirana_predictions(
             "explanation": explanation,
             "status_label": FORECAST_STATUS_LABELS.get(status, "Standard Sales Estimate"),
             "raw_status": status,
+            "forecast_method": prod.get("forecast_method"),
+            "model_version": prod.get("model_version"),
+            "forecast_confidence": prod.get("forecast_confidence"),
         })
 
     # Compute empirical forecast accuracy vs historical actuals using persisted 7-day forecasts
     with database.connection() as connection:
-        eval_rows = database.execute(
-            connection,
-            "SELECT f.shop_product_id, f.as_of_date, f.horizon_days, f.predicted_demand, "
-            "  (SELECT COALESCE(SUM(h.quantity_sold), 0) FROM historical_sales h "
-            "   WHERE h.shop_product_id = f.shop_product_id "
-            "   AND h.sale_date > f.as_of_date "
-            "   AND h.sale_date <= date(f.as_of_date, '+' || f.horizon_days || ' days')) AS actual_qty "
-            "FROM forecasts f JOIN shop_products sp USING (shop_product_id) "
-            "WHERE sp.shop_id = ? AND date(f.as_of_date, '+' || f.horizon_days || ' days') <= ? "
-            "ORDER BY f.as_of_date DESC LIMIT 240",
-            (shop_id, today.isoformat()),
-        ).fetchall()
+        if shop_product_id is not None:
+            eval_rows = database.execute(
+                connection,
+                "SELECT f.shop_product_id, f.as_of_date, f.horizon_days, f.predicted_demand, "
+                "  (SELECT COALESCE(SUM(h.quantity_sold), 0) FROM historical_sales h "
+                "   WHERE h.shop_product_id = f.shop_product_id "
+                "   AND h.sale_date > f.as_of_date "
+                "   AND h.sale_date <= date(f.as_of_date, '+' || f.horizon_days || ' days')) AS actual_qty "
+                "FROM forecasts f JOIN shop_products sp USING (shop_product_id) "
+                "WHERE sp.shop_id = ? AND f.shop_product_id = ? "
+                "AND date(f.as_of_date, '+' || f.horizon_days || ' days') <= ? "
+                "ORDER BY f.as_of_date DESC LIMIT 240",
+                (shop_id, shop_product_id, today.isoformat()),
+            ).fetchall()
+        else:
+            eval_rows = database.execute(
+                connection,
+                "SELECT f.shop_product_id, f.as_of_date, f.horizon_days, f.predicted_demand, "
+                "  (SELECT COALESCE(SUM(h.quantity_sold), 0) FROM historical_sales h "
+                "   WHERE h.shop_product_id = f.shop_product_id "
+                "   AND h.sale_date > f.as_of_date "
+                "   AND h.sale_date <= date(f.as_of_date, '+' || f.horizon_days || ' days')) AS actual_qty "
+                "FROM forecasts f JOIN shop_products sp USING (shop_product_id) "
+                "WHERE sp.shop_id = ? AND date(f.as_of_date, '+' || f.horizon_days || ' days') <= ? "
+                "ORDER BY f.as_of_date DESC LIMIT 240",
+                (shop_id, today.isoformat()),
+            ).fetchall()
 
     abs_errs, sq_errs, actuals_sum, per_sp_daily_err = [], [], 0.0, defaultdict(list)
     for er in eval_rows:
@@ -852,6 +895,9 @@ def get_kirana_predictions(
             "avg_unit_error": avg_diff,
             "spread_unit_error": spread_diff,
             "overall_error_pct": variance_pct,
+            "mae": avg_diff,
+            "rmse": spread_diff,
+            "wape": variance_pct,
             "summary_text": f"On average, past forecasts differed from actual sales by {avg_diff} units per product window ({variance_pct}% overall variance across {len(abs_errs)} checks).",
         }
     else:
@@ -911,8 +957,10 @@ def get_kirana_predictions(
 
     return {
         "shop_id": shop_id,
+        "selected_shop_product_id": shop_product_id,
         "horizon_days": horizon_days,
         "grain": grain,
+        "available_products": available_products,
         "timeline": timeline,
         "top_movers": top_movers,
         "restock_recommendations": restock_list,

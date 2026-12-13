@@ -1,7 +1,7 @@
 import csv
 import hashlib
 import io
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 import pandas as pd
@@ -38,14 +38,20 @@ def import_sales_csv(database: Database, shop_id: int, content: bytes) -> dict:
         header.strip()
         for header in next(csv.reader(io.StringIO(content.decode("utf-8-sig"))), [])
     ]
+    identifier_columns = [
+        column for column in ("source_sku", "shop_product_id") if column in headers
+    ]
+    if len(identifier_columns) != 1:
+        raise ValueError("CSV must contain exactly one of source_sku or shop_product_id")
+    identifier_column = identifier_columns[0]
     initial = validate_csv_bytes(
         content,
-        required_columns=["source_sku", "sale_date", "quantity_sold"],
+        required_columns=[identifier_column, "sale_date", "quantity_sold"],
         quantity_columns=["quantity_sold"],
         optional_quantity_columns=["sales_amount"] if "sales_amount" in headers else [],
         date_columns=["sale_date"],
         unit_columns=["unit"] if "unit" in headers else [],
-        unique_by=["source_sku", "sale_date"],
+        unique_by=[identifier_column, "sale_date"],
     )
     rejected_rows = [
         {
@@ -56,6 +62,7 @@ def import_sales_csv(database: Database, shop_id: int, content: bytes) -> dict:
     ]
 
     accepted_rows = []
+    synthetic_rows = 0
     with database.transaction() as connection:
         shop = database.execute(
             connection, "SELECT shop_id FROM shops WHERE shop_id = ?", (shop_id,)
@@ -72,16 +79,40 @@ def import_sales_csv(database: Database, shop_id: int, content: bytes) -> dict:
             raise IdempotencyConflict("This CSV file has already been imported")
 
         for row in initial.valid_rows.to_dict("records"):
-            source_sku = str(row["source_sku"]).strip()
-            product = database.execute(
-                connection,
-                "SELECT shop_product_id, unit, selling_price "
-                "FROM shop_products WHERE shop_id = ? AND source_sku = ?",
-                (shop_id, source_sku),
-            ).fetchone()
+            if identifier_column == "shop_product_id":
+                try:
+                    product_id_decimal = Decimal(str(row["shop_product_id"]).strip())
+                except (InvalidOperation, ValueError):
+                    product_id_decimal = Decimal("NaN")
+                if (
+                    not product_id_decimal.is_finite()
+                    or product_id_decimal <= 0
+                    or product_id_decimal != product_id_decimal.to_integral_value()
+                ):
+                    rejected_rows.append(
+                        {**row, "validation_errors": "shop_product_id: expected a positive integer"}
+                    )
+                    continue
+                product = database.execute(
+                    connection,
+                    "SELECT shop_product_id, unit, selling_price "
+                    "FROM shop_products WHERE shop_id = ? AND shop_product_id = ?",
+                    (shop_id, int(product_id_decimal)),
+                ).fetchone()
+            else:
+                source_sku = str(row["source_sku"]).strip()
+                product = database.execute(
+                    connection,
+                    "SELECT shop_product_id, unit, selling_price "
+                    "FROM shop_products WHERE shop_id = ? AND source_sku = ?",
+                    (shop_id, source_sku),
+                ).fetchone()
             if product is None:
                 rejected_rows.append(
-                    {**row, "validation_errors": "source_sku: no product in this shop"}
+                    {
+                        **row,
+                        "validation_errors": f"{identifier_column}: no product in this shop",
+                    }
                 )
                 continue
 
@@ -113,19 +144,28 @@ def import_sales_csv(database: Database, shop_id: int, content: bytes) -> dict:
             sales_amount = None if pd.isna(amount) else Decimal(str(amount))
             if sales_amount is None:
                 sales_amount = quantity * Decimal(str(product["selling_price"]))
+            dataset_label = str(row.get("dataset_label") or "").strip()
+            if dataset_label and dataset_label != "SYNTHETIC_DEMO_ONLY":
+                rejected_rows.append(
+                    {**row, "validation_errors": "dataset_label: unsupported label"}
+                )
+                continue
+            is_synthetic = dataset_label == "SYNTHETIC_DEMO_ONLY"
             database.execute(
                 connection,
                 "INSERT INTO historical_sales "
                 "(shop_product_id, sale_date, quantity_sold, sales_amount, is_synthetic) "
-                "VALUES (?, ?, ?, ?, FALSE)",
+                "VALUES (?, ?, ?, ?, ?)",
                 (
                     product["shop_product_id"],
                     row["sale_date"],
                     quantity,
                     sales_amount,
+                    is_synthetic,
                 ),
             )
             accepted_rows.append(row)
+            synthetic_rows += int(is_synthetic)
 
         quarantine_path = _write_quarantine(shop_id, file_hash, rejected_rows)
         status = (
@@ -147,6 +187,7 @@ def import_sales_csv(database: Database, shop_id: int, content: bytes) -> dict:
         "shop_id": shop_id,
         "status": status,
         "accepted_rows": len(accepted_rows),
+        "synthetic_rows": synthetic_rows,
         "rejected_rows": len(rejected_rows),
         "quarantine_file": quarantine_path,
         "validation_errors": [

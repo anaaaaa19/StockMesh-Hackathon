@@ -41,3 +41,34 @@ def test_csv_import_accepts_valid_rows_and_quarantines_unknown_products(
     assert sales["sales_amount"] == 20
     assert sales["is_synthetic"] == 0
 
+
+def test_csv_import_scopes_product_ids_and_preserves_synthetic_label(
+    tmp_path, monkeypatch
+):
+    database = make_database(tmp_path)
+    import_directory = tmp_path / "quarantine"
+    monkeypatch.setattr("stockmesh.services.csv_import.QUARANTINE_DIR", import_directory)
+    content = (
+        "shop_product_id,sale_date,quantity_sold,unit,sales_amount,dataset_label\n"
+        "11,2026-05-01,2,pack,20,SYNTHETIC_DEMO_ONLY\n"
+        "999,2026-05-01,1,pack,10,SYNTHETIC_DEMO_ONLY\n"
+    ).encode()
+
+    result = import_sales_csv(database, 1, content)
+
+    assert result["status"] == "partial"
+    assert result["accepted_rows"] == 1
+    assert result["synthetic_rows"] == 1
+    assert result["rejected_rows"] == 1
+    with database.connection() as connection:
+        sales = database.execute(
+            connection,
+            "SELECT shop_product_id, quantity_sold, sales_amount, is_synthetic "
+            "FROM historical_sales",
+        ).fetchall()
+    assert len(sales) == 1
+    assert sales[0]["shop_product_id"] == 11
+    assert sales[0]["quantity_sold"] == 2
+    assert sales[0]["sales_amount"] == 20
+    assert sales[0]["is_synthetic"] == 1
+

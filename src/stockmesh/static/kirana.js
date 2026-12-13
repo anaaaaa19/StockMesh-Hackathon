@@ -56,6 +56,7 @@ const state = {
   inventorySelected: new Set(),
   predictionHorizon: 14,
   predictionGrain: "day",
+  predictionProductId: "",
   buyTab: "suggested",
   buyStatusFilter: "all",
   nearbyTab: "nearby",
@@ -630,7 +631,8 @@ function openCsvUploadModal(kind = "sales") {
               + (errs.length ? `<ul style="margin:6px 0 0 18px;font-size:12px">${errs.slice(0, 6).map((e) => `<li>${esc(typeof e === "string" ? e : JSON.stringify(e))}</li>`).join("")}</ul>` : "");
           } else {
             const errs = res.validation_errors || [];
-            msg.innerHTML = `<div>Accepted <strong>${esc(res.accepted_rows ?? 0)}</strong> sales rows.${res.rejected_rows ? ` Quarantined invalid rows: <strong>${esc(res.rejected_rows)}</strong>.` : ""}</div>`
+            const syntheticCount = Number(res.synthetic_rows || 0);
+            msg.innerHTML = `<div>Accepted <strong>${esc(res.accepted_rows ?? 0)}</strong> sales rows.${syntheticCount ? ` Includes <strong>${esc(syntheticCount)}</strong> clearly labeled synthetic demo rows.` : ""}${res.rejected_rows ? ` Quarantined invalid rows: <strong>${esc(res.rejected_rows)}</strong>.` : ""}</div>`
               + (errs.length ? `<ul style="margin:6px 0 0 18px;font-size:12px">${errs.slice(0, 6).map((e) => `<li>${esc(e)}</li>`).join("")}</ul>` : "");
           }
           msg.hidden = false;
@@ -1333,12 +1335,16 @@ async function renderInventory() {
 async function renderPredictions() {
   setLoading("Loading Smart Demand Predictions...");
   try {
+    const productParam = state.predictionProductId
+      ? `&shop_product_id=${encodeURIComponent(state.predictionProductId)}`
+      : "";
     const data = await apiFetch(
-      `/shops/${state.shop.shop_id}/kirana/predictions?horizon_days=${state.predictionHorizon}&grain=${state.predictionGrain}`
+      `/shops/${state.shop.shop_id}/kirana/predictions?horizon_days=${state.predictionHorizon}&grain=${state.predictionGrain}${productParam}`
     );
     const movers = data.top_movers || [];
     const restock = data.restock_recommendations || [];
     const lowDemand = data.low_demand_products || [];
+    const allProducts = data.available_products || data.all_products || [];
     const fq = data.forecast_quality || {};
     const forecastCarouselHtml = (restock.length || movers.length)
       ? renderHorizontalCarousel({
@@ -1382,6 +1388,10 @@ async function renderPredictions() {
           <div class="page-sub">Know what will sell more and when to restock using historical sales and inventory signals.</div>
         </div>
         <div class="header-actions">
+          <select id="pred-product-select" class="field-input" aria-label="Select forecast product">
+            <option value="">All products</option>
+            ${allProducts.map((p) => `<option value="${p.shop_product_id}" ${String(state.predictionProductId) === String(p.shop_product_id) ? "selected" : ""}>${esc(p.product_name)}</option>`).join("")}
+          </select>
           <div class="tabs" id="pred-horizon-tabs">
             ${[7, 14, 30].map((h) => `<button type="button" class="tab-btn ${state.predictionHorizon === h ? "active" : ""}" data-horizon="${h}">${h} Days</button>`).join("")}
           </div>
@@ -1405,9 +1415,9 @@ async function renderPredictions() {
           ${
             fq.available
               ? `<div class="grid-3" style="margin-bottom:10px">
-                  <div style="background:var(--surface-soft);padding:10px;border-radius:8px"><div style="font-size:11.5px;color:var(--muted)">Avg Difference</div><div class="kpi-value" style="font-size:18px">${esc(fq.avg_unit_error)} u</div></div>
-                  <div style="background:var(--surface-soft);padding:10px;border-radius:8px"><div style="font-size:11.5px;color:var(--muted)">Typical Spread</div><div class="kpi-value" style="font-size:18px">${esc(fq.spread_unit_error)} u</div></div>
-                  <div style="background:var(--surface-soft);padding:10px;border-radius:8px"><div style="font-size:11.5px;color:var(--muted)">Overall Variance</div><div class="kpi-value" style="font-size:18px">${esc(fq.overall_error_pct)}%</div></div>
+                  <div style="background:var(--surface-soft);padding:10px;border-radius:8px"><div style="font-size:11.5px;color:var(--muted)">MAE</div><div class="kpi-value" style="font-size:18px">${esc(fq.mae ?? fq.avg_unit_error)} u</div></div>
+                  <div style="background:var(--surface-soft);padding:10px;border-radius:8px"><div style="font-size:11.5px;color:var(--muted)">RMSE</div><div class="kpi-value" style="font-size:18px">${esc(fq.rmse ?? fq.spread_unit_error)} u</div></div>
+                  <div style="background:var(--surface-soft);padding:10px;border-radius:8px"><div style="font-size:11.5px;color:var(--muted)">WAPE</div><div class="kpi-value" style="font-size:18px">${esc(fq.wape ?? fq.overall_error_pct)}%</div></div>
                 </div>
                 <p style="font-size:13px;color:var(--muted)">${esc(fq.summary_text)}</p>`
               : `<p style="font-size:13.5px;color:var(--muted)">${esc(fq.summary_text || "Accuracy metrics appear once historical predictions overlap with completed sales.")}</p>`
@@ -1441,6 +1451,11 @@ async function renderPredictions() {
 
     $$("#pred-horizon-tabs .tab-btn").forEach((b) => b.addEventListener("click", async () => { state.predictionHorizon = Number(b.dataset.horizon); await renderPredictions(); enhanceViewMotion($("#view-root")); }));
     $$("#pred-grain-tabs .tab-btn").forEach((b) => b.addEventListener("click", async () => { state.predictionGrain = b.dataset.grain; await renderPredictions(); enhanceViewMotion($("#view-root")); }));
+    $("#pred-product-select")?.addEventListener("change", async (event) => {
+      state.predictionProductId = event.target.value;
+      await renderPredictions();
+      enhanceViewMotion($("#view-root"));
+    });
     $$(".go-buy-btn").forEach((b) =>
       b.addEventListener("click", () => {
         const item = restock[Number(b.dataset.idx)];

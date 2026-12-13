@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from stockmesh.db.database import Database
 from stockmesh.services.execution_store import ExecutionConflict
+from stockmesh.services.inventory import InventoryNotFound
 from stockmesh.services.kirana import (
     SESSION_COOKIE_NAME,
     SESSION_TTL_DAYS,
@@ -322,8 +323,12 @@ def kirana_router(database, shop_access):
                 owner_name=body.owner_name,
                 contact_phone=body.contact_phone,
             )
+        except InventoryNotFound as exc:
+            raise HTTPException(status_code=404, detail=f"Shop #{body.shop_id} was not found") from exc
         except PermissionError as exc:
             raise HTTPException(status_code=401, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         response.set_cookie(
             key=SESSION_COOKIE_NAME,
@@ -447,8 +452,15 @@ def kirana_router(database, shop_access):
         db: Db,
         horizon_days: int = Query(default=14, ge=7, le=30),
         grain: Literal["day", "week", "month"] = Query(default="day"),
+        shop_product_id: int | None = Query(default=None, ge=1),
     ):
-        return get_kirana_predictions(db, shop_id, horizon_days=horizon_days, grain=grain)
+        return get_kirana_predictions(
+            db,
+            shop_id,
+            horizon_days=horizon_days,
+            grain=grain,
+            shop_product_id=shop_product_id,
+        )
 
     @router.get("/shops/{shop_id}/kirana/procurement", dependencies=[Scope])
     def procurement(shop_id: int, db: Db):
