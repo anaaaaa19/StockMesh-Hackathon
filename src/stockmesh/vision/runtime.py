@@ -186,6 +186,12 @@ class SmartScanVisionRuntime:
         elif clf_ready or det_ready:
             status = "partial"
             message = "; ".join(err for err in [self.detector_error, self.classifier_error] if err)
+        elif all(
+            error and "weights missing" in error.casefold()
+            for error in (self.detector_error, self.classifier_error)
+        ):
+            status = "runtime_missing"
+            message = "; ".join(err for err in [self.detector_error, self.classifier_error] if err)
         else:
             status = "error"
             message = "; ".join(err for err in [self.detector_error, self.classifier_error] if err) or "Visual models failed to load."
