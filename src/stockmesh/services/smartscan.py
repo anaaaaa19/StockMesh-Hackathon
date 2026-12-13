@@ -27,6 +27,8 @@ from rapidfuzz import fuzz
 from stockmesh.services.analysis import refresh_alerts
 from stockmesh.services.inventory import IdempotencyConflict, InventoryNotFound, apply_inventory_operation
 from stockmesh.services.kirana_extensions import add_kirana_product, update_kirana_product
+from stockmesh.vision.runtime import get_vision_runtime
+from stockmesh.vision.taxonomy import map_class_to_kirana
 
 MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB
 ALLOWED_IMAGE_FORMATS = {"PNG", "JPEG", "WEBP", "BMP", "GIF", "MPO"}
@@ -156,72 +158,11 @@ def _resolve_onnx_model_path() -> Path:
 
 
 def get_smartscan_status() -> dict[str, Any]:
-    """Return honest capability status for SmartScan vision, OCR, and barcode components."""
-    onnx_available = False
-    try:
-        import onnxruntime  # noqa: F401
-        onnx_available = True
-    except ImportError:
-        onnx_available = False
-
-    paddle_available = False
-    try:
-        import paddleocr  # noqa: F401
-        paddle_available = True
-    except ImportError:
-        paddle_available = False
-
-    model_path = _resolve_onnx_model_path()
-    model_exists = model_path.is_file()
-    vision_ready = onnx_available and model_exists
-
-    if vision_ready:
-        vision_status = "ready"
-        vision_message = "On-device product packaging detector is active."
-    elif not onnx_available and not model_exists:
-        vision_status = "not_configured"
-        vision_message = (
-            "Visual packaging model weights are optional and not currently configured. "
-            "Barcode reading, packaging label parsing, and manual product entry are ready to use."
-        )
-    elif not model_exists:
-        vision_status = "not_configured"
-        vision_message = (
-            "No local packaging detector file is installed yet. "
-            "Barcode scanning, packaging text clues, and manual confirmation remain available."
-        )
-    else:
-        vision_status = "runtime_missing"
-        vision_message = (
-            "Model file found, but optional ONNX runtime is not installed in this environment. "
-            "Barcode and text-assisted registration remain fully operational."
-        )
-
-    return {
-        "vision_runtime": {
-            "configured": vision_ready,
-            "status": vision_status,
-            "license_profile": "Apache-2.0 / MIT-compatible optional ONNX adapter",
-            "onnx_runtime_installed": onnx_available,
-            "model_file_present": model_exists,
-            "message": vision_message,
-        },
-        "ocr_runtime": {
-            "backend_ocr_installed": paddle_available,
-            "context_parser_ready": True,
-            "message": (
-                "Packaging text OCR & parser active."
-                if paddle_available
-                else "Packaging label parser active (enter or paste label text alongside photo/barcode)."
-            ),
-        },
-        "barcode_runtime": {
-            "backend_catalog_lookup_ready": True,
-            "browser_live_barcode_supported": True,
-        },
-        "max_image_mb": MAX_IMAGE_BYTES // (1024 * 1024),
-        "allowed_formats": sorted(ALLOWED_IMAGE_FORMATS),
-    }
+    """Return actual model load state, versions, device, OCR, and barcode capabilities."""
+    status = get_vision_runtime().get_status()
+    status["max_image_mb"] = MAX_IMAGE_BYTES // (1024 * 1024)
+    status["allowed_formats"] = sorted(ALLOWED_IMAGE_FORMATS)
+    return status
 
 
 def _validate_and_inspect_image(image_bytes: bytes) -> dict[str, Any]:
@@ -244,8 +185,9 @@ def _validate_and_inspect_image(image_bytes: bytes) -> dict[str, Any]:
                 raise SmartScanValidationError("Image is too small to inspect.")
             gray = rgb.convert("L")
             mean_brightness = float(ImageStat.Stat(gray).mean[0])
+            std_contrast = float(ImageStat.Stat(gray).stddev[0])
             arr = np.asarray(gray.resize((min(width, 320), min(height, 320))), dtype=np.float32)
-            # Lightweight Laplacian-like edge variance proxy for blur guidance
+            # Lightweight edge variance proxy for blur guidance
             if arr.shape[0] > 4 and arr.shape[1] > 4:
                 dx = np.abs(np.diff(arr, axis=1))[:-1, :]
                 dy = np.abs(np.diff(arr, axis=0))[:, :-1]
@@ -272,32 +214,15 @@ def _validate_and_inspect_image(image_bytes: bytes) -> dict[str, Any]:
         "width": width,
         "height": height,
         "mean_brightness": round(mean_brightness, 1),
+        "std_contrast": round(std_contrast, 1),
         "sharpness_score": round(sharpness, 2),
         "warnings": warnings,
     }
 
 
-def _extract_ocr_lines_backend(image_bytes: bytes) -> list[str]:
-    """Optionally extract OCR text using PaddleOCR if installed cleanly; else return []."""
-    try:
-        from paddleocr import PaddleOCR  # type: ignore[import-not-found]
-    except ImportError:
-        return []
-    try:
-        ocr = PaddleOCR(use_angle_cls=True, lang="en", show_log=False)
-        with Image.open(io.BytesIO(image_bytes)) as img:
-            arr = np.asarray(img.convert("RGB"))
-        raw = ocr.ocr(arr, cls=True)
-        lines: list[str] = []
-        for page in raw or []:
-            for det in page or []:
-                if det and len(det) >= 2 and isinstance(det[1], (list, tuple)) and det[1]:
-                    txt = str(det[1][0]).strip()
-                    if txt:
-                        lines.append(txt)
-        return lines
-    except Exception:
-        return []
+def _extract_ocr_lines_backend(image_bytes: bytes, crops_norm: list[list[float]] | None = None) -> dict[str, Any]:
+    """Extract packaging text using loaded RapidOCR ONNX runtime."""
+    return get_vision_runtime().extract_ocr(image_bytes, crops_norm=crops_norm)
 
 
 def _parse_date_candidate(text: str) -> str | None:
@@ -444,96 +369,103 @@ def parse_packaging_text(raw_text: str | None) -> dict[str, Any]:
     }
 
 
-def _detect_objects_onnx(image_bytes: bytes) -> dict[str, Any]:
-    """Run optional ONNX object detector cleanly without AGPL code.
+def detect_smartscan_objects(image_bytes: bytes, *, score_threshold: float = 0.45) -> dict[str, Any]:
+    """Run retail object detection + per-crop classification (read-only inference)."""
+    image_meta = _validate_and_inspect_image(image_bytes)
+    runtime = get_vision_runtime()
+    det_res = runtime.detect_objects(image_bytes, score_threshold=score_threshold)
+    detections = det_res.get("detections") or []
+    full_clf = runtime.classify_image(image_bytes) if detections else None
+    classified_boxes: list[dict[str, Any]] = []
+    for det in detections:
+        box = det.get("bbox_norm") or [0.0, 0.0, 1.0, 1.0]
+        box_area = max(0.0, (box[2] - box[0]) * (box[3] - box[1]))
+        clf = runtime.classify_image(image_bytes, bbox_norm=box) if box_area >= 0.08 else full_clf
+        top = (clf or {}).get("top_prediction") or {}
+        classified_boxes.append(
+            {
+                **det,
+                "raw_class": top.get("raw_class"),
+                "category": top.get("kirana_category") or det.get("category") or "general",
+                "display_label": top.get("display_label") or "Packaged Product",
+                "classification_confidence": top.get("confidence", 0.0),
+                "top5_predictions": (clf or {}).get("top5_predictions") or [],
+            }
+        )
+    return {
+        "status": det_res.get("status", "unavailable"),
+        "error": det_res.get("error"),
+        "model": det_res.get("model"),
+        "detections": classified_boxes,
+        "count": len(classified_boxes),
+        "no_product_detected": len(classified_boxes) == 0,
+        "image_info": image_meta,
+        "latency_ms": det_res.get("latency_ms", 0.0),
+    }
 
-    Returns {status, detections: [{index, label, category, confidence, bbox_norm}]}
-    where status is 'ok', 'not_configured', or 'runtime_missing'.
-    """
-    model_path = _resolve_onnx_model_path()
-    try:
-        import onnxruntime as ort  # type: ignore[import-not-found]
-    except ImportError:
-        return {"status": "not_configured" if not model_path.is_file() else "runtime_missing", "detections": []}
 
-    if not model_path.is_file():
-        return {"status": "not_configured", "detections": []}
+def classify_smartscan_product(image_bytes: bytes, *, bbox_norm: list[float] | None = None) -> dict[str, Any]:
+    """Run fine-grained grocery packaging classification (read-only inference)."""
+    image_meta = _validate_and_inspect_image(image_bytes)
+    res = get_vision_runtime().classify_image(image_bytes, bbox_norm=bbox_norm)
+    return {
+        **res,
+        "image_info": image_meta,
+    }
 
-    try:
-        session = ort.InferenceSession(str(model_path), providers=["CPUExecutionProvider"])
-        input_meta = session.get_inputs()[0]
-        shape = input_meta.shape
-        target_h = int(shape[2]) if len(shape) >= 4 and isinstance(shape[2], int) else 640
-        target_w = int(shape[3]) if len(shape) >= 4 and isinstance(shape[3], int) else 640
 
-        with Image.open(io.BytesIO(image_bytes)) as img:
-            rgb = img.convert("RGB").resize((target_w, target_h))
-            arr = (np.asarray(rgb, dtype=np.float32) / 255.0).transpose(2, 0, 1)[None, ...]
+def extract_smartscan_ocr(image_bytes: bytes) -> dict[str, Any]:
+    """Run RapidOCR + context-aware Indian packaging parser (read-only inference)."""
+    image_meta = _validate_and_inspect_image(image_bytes)
+    ocr_res = get_vision_runtime().extract_ocr(image_bytes)
+    parsed = parse_packaging_text(ocr_res.get("full_text", ""))
+    return {
+        "status": ocr_res.get("status", "unavailable"),
+        "error": ocr_res.get("error"),
+        "engine": ocr_res.get("engine", "RapidOCR"),
+        "lines": ocr_res.get("lines") or [],
+        "full_text": ocr_res.get("full_text", ""),
+        "parsed": parsed,
+        "image_info": image_meta,
+        "latency_ms": ocr_res.get("latency_ms", 0.0),
+    }
 
-        outputs = session.run(None, {input_meta.name: arr})
-        if not outputs:
-            return {"status": "ok", "detections": []}
 
-        # Generic YOLOv8/ONNX head decoding: [1, 4+C, N] or [1, N, 6]
-        pred = np.asarray(outputs[0])
-        detections: list[dict[str, Any]] = []
-        if pred.ndim == 3 and pred.shape[1] in (6, 7) and pred.shape[2] > 7:
-            # Post-NMS [1, 6, N] transposed or standard
-            pred = pred.transpose(0, 2, 1)
-        if pred.ndim == 3 and pred.shape[2] == 6:
-            for row in pred[0]:
-                x1, y1, x2, y2, score, cls_idx = [float(v) for v in row]
-                if score < 0.30:
-                    continue
-                cid = int(cls_idx)
-                label = DEFAULT_KIRANA_CLASSES[cid] if 0 <= cid < len(DEFAULT_KIRANA_CLASSES) else "packaged_food"
-                detections.append(
-                    {
-                        "index": len(detections),
-                        "label": label,
-                        "category": label.replace("_", " "),
-                        "confidence": round(min(1.0, max(0.0, score)), 3),
-                        "bbox_norm": [
-                            round(max(0.0, min(1.0, x1 / target_w)), 4),
-                            round(max(0.0, min(1.0, y1 / target_h)), 4),
-                            round(max(0.0, min(1.0, x2 / target_w)), 4),
-                            round(max(0.0, min(1.0, y2 / target_h)), 4),
-                        ],
-                    }
-                )
-        elif pred.ndim == 3 and pred.shape[1] >= 5:
-            # Raw [1, 4+C, N] without embedded NMS
-            mat = pred[0].T  # [N, 4+C]
-            boxes = mat[:, :4]
-            scores_mat = mat[:, 4:]
-            cls_ids = np.argmax(scores_mat, axis=1)
-            confidences = scores_mat[np.arange(len(mat)), cls_ids]
-            keep = confidences >= 0.35
-            candidates = sorted(
-                zip(boxes[keep], confidences[keep], cls_ids[keep]),
-                key=lambda item: float(item[1]),
-                reverse=True,
-            )[:8]
-            for box, score, cid in candidates:
-                cx, cy, w, h = [float(v) for v in box]
-                x1 = max(0.0, min(1.0, (cx - w / 2.0) / target_w))
-                y1 = max(0.0, min(1.0, (cy - h / 2.0) / target_h))
-                x2 = max(0.0, min(1.0, (cx + w / 2.0) / target_w))
-                y2 = max(0.0, min(1.0, (cy + h / 2.0) / target_h))
-                cls_int = int(cid)
-                label = DEFAULT_KIRANA_CLASSES[cls_int] if 0 <= cls_int < len(DEFAULT_KIRANA_CLASSES) else "packaged_food"
-                detections.append(
-                    {
-                        "index": len(detections),
-                        "label": label,
-                        "category": label.replace("_", " "),
-                        "confidence": round(float(score), 3),
-                        "bbox_norm": [round(x1, 4), round(y1, 4), round(x2, 4), round(y2, 4)],
-                    }
-                )
-        return {"status": "ok", "detections": detections}
-    except Exception:
-        return {"status": "error", "detections": []}
+def recognize_smartscan_barcode(
+    database,
+    shop_id: int | None = None,
+    *,
+    image_bytes: bytes | None = None,
+    barcode: str | None = None,
+) -> dict[str, Any]:
+    """Decode barcodes from image via ZXing-C++ and match shop/canonical catalogs."""
+    decoded: list[dict[str, Any]] = []
+    latency_ms = 0.0
+    if image_bytes is not None:
+        _validate_and_inspect_image(image_bytes)
+        res = get_vision_runtime().decode_barcodes(image_bytes)
+        decoded = res.get("barcodes") or []
+        latency_ms = float(res.get("latency_ms", 0.0))
+
+    primary = re.sub(r"\s+", "", barcode or "").strip() or (decoded[0]["value"] if decoded else "")
+    existing_product = None
+    shared_canonical = None
+    if primary:
+        with database.connect() as connection:
+            if shop_id is not None:
+                existing_product = _lookup_shop_barcode(database, connection, shop_id, primary)
+            if existing_product is None:
+                shared_canonical = _lookup_shared_canonical_by_barcode(database, connection, primary)
+
+    return {
+        "status": "detected" if primary else "unavailable",
+        "primary_barcode": primary or None,
+        "barcodes_detected": decoded,
+        "duplicate_found": existing_product is not None,
+        "existing_product": existing_product,
+        "canonical_match": shared_canonical,
+        "latency_ms": latency_ms,
+    }
 
 
 def _lookup_shop_barcode(database, connection, shop_id: int, barcode: str) -> dict[str, Any] | None:
@@ -689,6 +621,8 @@ def _build_spoken_summary(
     category: str,
     confidence_tier: str,
     existing_product: dict[str, Any] | None,
+    brand_confirmed: bool,
+    no_product_detected: bool,
     mrp: float | None,
     package_size: float | None,
     package_unit: str | None,
@@ -697,6 +631,12 @@ def _build_spoken_summary(
     if package_size is not None and package_unit:
         qty_txt = int(package_size) if package_size == int(package_size) else package_size
         size_part = f" ({qty_txt} {package_unit})"
+
+    if no_product_detected:
+        return {
+            "en": "No grocery product could be detected in this photo. Please place a packet clearly in light or enter details manually.",
+            "hi": "Is photo mein koi grocery packet nahi dikh raha hai. Kripya packet saaf roshni mein rakhein ya details khud bharein.",
+        }
 
     if existing_product:
         en = (
@@ -711,10 +651,11 @@ def _build_spoken_summary(
         )
         return {"en": en, "hi": hi}
 
+    cat_label = (category or "General").replace("_", " ").title()
     if confidence_tier == "HIGH":
         mrp_txt = f" MRP {mrp:g} rupees." if mrp else ""
         en = (
-            f"Identified {product_name}{size_part} under {category.replace('_', ' ')}.{mrp_txt} "
+            f"Product detected: {product_name}{size_part}. Category: {cat_label}.{mrp_txt} "
             "Please review price and quantity before adding to stock."
         )
         hi = (
@@ -724,16 +665,13 @@ def _build_spoken_summary(
         return {"en": en, "hi": hi}
 
     if confidence_tier == "MEDIUM":
-        parts = [f"Category looks like {category.replace('_', ' ')}"]
-        if package_size and package_unit:
-            parts.append(f"size {size_part.strip(' ()')}")
-        if mrp:
-            parts.append(f"MRP {mrp:g} rupees")
+        brand_clause = "Brand could not be confirmed." if not brand_confirmed else ""
+        mrp_clause = f" MRP detected: {mrp:g} rupees." if mrp else ""
         en = (
-            f"{', '.join(parts)}. Please confirm the product name, brand, and selling price before saving."
-        )
+            f"Product detected. Category: {cat_label}.{mrp_clause} {brand_clause} Please confirm the product details."
+        ).replace("  ", " ").strip()
         hi = (
-            "Packaging ki kuch jaankari mili hai. Kripya product ka naam, brand aur bikri daam check karke save karein."
+            f"Product pehchan: Category {cat_label}. Brand pakka nahi hai. Kripya product ki jaankari check karke save karein."
         )
         return {"en": en, "hi": hi}
 
@@ -751,33 +689,106 @@ def analyze_product_scan(
     barcode: str | None = None,
     ocr_text_hint: str | None = None,
     detector: Callable[[bytes], dict[str, Any]] | None = None,
+    classifier: Callable[[bytes, list[float] | None], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Analyze a captured/uploaded image, barcode, and optional packaging text for one shop."""
+    """Execute full multi-stage SmartScan recognition pipeline without auto-saving DB state."""
+    import time as _time
+
+    t_start = _time.perf_counter()
     normalized_barcode = re.sub(r"\s+", "", barcode or "").strip()
     if len(normalized_barcode) > 64:
         raise SmartScanValidationError("Barcode value is too long.")
 
     image_meta: dict[str, Any] | None = None
-    vision_result: dict[str, Any] = {"status": "no_image", "detections": []}
-    backend_ocr_lines: list[str] = []
+    vision_result: dict[str, Any] = {"status": "no_image", "detections": [], "latency_ms": 0.0}
+    classifier_result: dict[str, Any] = {"status": "no_image", "predictions": [], "top5_predictions": [], "latency_ms": 0.0}
+    ocr_result: dict[str, Any] = {"status": "no_image", "lines": [], "full_text": "", "latency_ms": 0.0}
+    barcode_decode_result: dict[str, Any] = {"status": "no_image", "barcodes": [], "latency_ms": 0.0}
+    runtime = get_vision_runtime()
 
     if image_bytes is not None:
         image_meta = _validate_and_inspect_image(image_bytes)
-        run_detector = detector or _detect_objects_onnx
-        vision_result = run_detector(image_bytes)
-        backend_ocr_lines = _extract_ocr_lines_backend(image_bytes)
+        if detector is not None:
+            vision_result = detector(image_bytes)
+        else:
+            vision_result = runtime.detect_objects(image_bytes, score_threshold=0.45)
+
+        raw_boxes = vision_result.get("detections") or []
+        crop_boxes = [b["bbox_norm"] for b in raw_boxes if b.get("bbox_norm")]
+
+        # Run classifier on each detected bounding box (using full-frame context when boxes are dense tiny shelf tiles < 8% area)
+        enriched_boxes: list[dict[str, Any]] = []
+        clf_total_ms = 0.0
+        if raw_boxes:
+            need_full = any(
+                max(0.0, (b["bbox_norm"][2] - b["bbox_norm"][0]) * (b["bbox_norm"][3] - b["bbox_norm"][1])) < 0.08
+                for b in raw_boxes
+                if b.get("bbox_norm")
+            )
+            full_clf = (
+                (classifier(image_bytes, None) if classifier is not None else runtime.classify_image(image_bytes))
+                if need_full
+                else None
+            )
+            if full_clf is not None:
+                clf_total_ms += float(full_clf.get("latency_ms", 0.0))
+
+            for b in raw_boxes:
+                box = b.get("bbox_norm")
+                box_area = max(0.0, (box[2] - box[0]) * (box[3] - box[1])) if (box and len(box) == 4) else 0.0
+                if classifier is not None:
+                    clf = classifier(image_bytes, box)
+                elif detector is not None and b.get("category") and b.get("confidence", 0) >= 0.45:
+                    clf = runtime.classify_image(image_bytes, bbox_norm=box) if box_area >= 0.08 else (full_clf or runtime.classify_image(image_bytes))
+                    if clf.get("status") != "ok":
+                        mapped = map_class_to_kirana(b["category"])
+                        clf = {"status": "ok", "top_prediction": {"raw_class": b["category"], "kirana_category": mapped["category"], "display_label": mapped["display_label"], "suggested_unit": mapped["suggested_unit"], "confidence": b["confidence"]}, "top5_predictions": [], "latency_ms": 0.0}
+                elif box_area >= 0.08:
+                    clf = runtime.classify_image(image_bytes, bbox_norm=box)
+                    clf_total_ms += float(clf.get("latency_ms", 0.0))
+                else:
+                    clf = full_clf or runtime.classify_image(image_bytes)
+                top = clf.get("top_prediction") or {}
+                enriched_boxes.append(
+                    {
+                        **b,
+                        "raw_class": top.get("raw_class") or b.get("raw_class"),
+                        "category": (b.get("category") if (detector is not None and b.get("category") != "packaged_product") else top.get("kirana_category")) or b.get("category") or "general",
+                        "display_label": top.get("display_label") or b.get("display_label") or str(b.get("category") or "Packaged Product").replace("_", " ").title(),
+                        "classification_confidence": top.get("confidence", b.get("confidence", 0.0)),
+                        "top5_predictions": clf.get("top5_predictions") or [],
+                    }
+                )
+            vision_result["detections"] = enriched_boxes
+            classifier_result = {
+                "status": "ok",
+                "top_prediction": enriched_boxes[0],
+                "top5_predictions": enriched_boxes[0].get("top5_predictions") or [],
+                "latency_ms": round(clf_total_ms, 2),
+            }
+        else:
+            classifier_result = classifier(image_bytes, None) if classifier is not None else runtime.classify_image(image_bytes)
+
+        ocr_result = _extract_ocr_lines_backend(image_bytes, crops_norm=crop_boxes)
+        barcode_decode_result = runtime.decode_barcodes(image_bytes, crops_norm=crop_boxes)
 
     if not image_bytes and not normalized_barcode and not (ocr_text_hint or "").strip():
         raise SmartScanValidationError(
             "Provide a product photo, barcode, or packaging text to run SmartScan."
         )
 
+    backend_ocr_text = ocr_result.get("full_text", "")
     combined_text = "\n".join(
-        part for part in [*(backend_ocr_lines or []), (ocr_text_hint or "").strip()] if part
+        part for part in [backend_ocr_text.strip(), (ocr_text_hint or "").strip()] if part
     ).strip()
     parsed = parse_packaging_text(combined_text)
 
-    effective_barcode = normalized_barcode or (parsed.get("inline_barcode") or "")
+    server_decoded_barcode = (
+        barcode_decode_result["barcodes"][0]["value"]
+        if barcode_decode_result.get("barcodes")
+        else ""
+    )
+    effective_barcode = normalized_barcode or server_decoded_barcode or (parsed.get("inline_barcode") or "")
 
     with database.connect() as connection:
         shop_row = database.execute(
@@ -802,17 +813,43 @@ def analyze_product_scan(
         if existing_product is None and combined_text:
             fuzzy_own, canon_candidates = _fuzzy_catalog_matches(database, connection, shop_id, combined_text)
 
-    # Determine calibrated 3-state confidence tier honestly (HIGH / MEDIUM / LOW)
     detections = vision_result.get("detections") or []
     top_detection = detections[0] if detections else None
+    top_clf = classifier_result.get("top_prediction") or {}
+    top_clf_conf = float(top_clf.get("classification_confidence") or top_clf.get("confidence") or 0.0)
+    top_clf_cat = top_clf.get("kirana_category") or top_clf.get("category")
+    top_clf_unit = top_clf.get("suggested_unit")
+
+    # Detect blank / uniform / unsupported images honestly instead of guessing
+    is_blank_or_uniform = bool(
+        image_meta
+        and not detections
+        and (image_meta.get("std_contrast", 25.0) < 10.0 or image_meta.get("sharpness_score", 20.0) < 1.2)
+        and not effective_barcode
+        and not combined_text
+    )
+    no_product_detected = bool(
+        image_bytes is not None
+        and not detections
+        and (is_blank_or_uniform or (top_clf_conf < 0.45 and not effective_barcode and not combined_text))
+    )
+
     top_canon = canon_candidates[0] if canon_candidates else None
 
     suggested_brand = ""
-    brand_status = "awaiting_confirmation"
+    brand_status = "not_confirmed"
+    brand_display = "Not confirmed"
     suggested_variant = ""
+    variant_status = "not_confirmed"
+    variant_display = "Not confirmed"
     suggested_name = ""
-    suggested_category = parsed.get("category_hint") or (top_detection.get("category") if top_detection else None) or "general"
-    suggested_unit = parsed.get("package_unit") or "packet"
+    suggested_category = (
+        parsed.get("category_hint")
+        or (top_detection.get("category") if top_detection else None)
+        or (top_clf_cat if (not no_product_detected and top_clf_conf >= 0.45) else None)
+        or "general"
+    )
+    suggested_unit = parsed.get("package_unit") or top_clf_unit or "packet"
     suggested_size = parsed.get("package_size")
     suggested_mrp = parsed.get("mrp")
     suggested_expiry = parsed.get("expiry_date")
@@ -828,8 +865,11 @@ def analyze_product_scan(
         suggested_name = existing_product["product_name"]
         suggested_category = existing_product["category"] or suggested_category
         suggested_brand = existing_product["brand"] or ""
-        brand_status = "verified_catalog" if suggested_brand else "unbranded_or_unverified"
+        brand_status = "verified_catalog" if suggested_brand else "not_confirmed"
+        brand_display = suggested_brand or "Not confirmed"
         suggested_variant = existing_product["variant"] or ""
+        variant_status = "verified_catalog" if suggested_variant else "not_confirmed"
+        variant_display = suggested_variant or "Not confirmed"
         suggested_unit = existing_product["unit"] or suggested_unit
         suggested_size = existing_product["package_size"] or suggested_size
         canonical_product_id = existing_product["canonical_product_id"]
@@ -844,8 +884,11 @@ def analyze_product_scan(
         suggested_name = shared_canonical["standard_name"]
         suggested_category = shared_canonical["category"] or suggested_category
         suggested_brand = shared_canonical["brand"] or ""
-        brand_status = "verified_catalog" if suggested_brand else "unbranded_or_unverified"
+        brand_status = "verified_catalog" if suggested_brand else "not_confirmed"
+        brand_display = suggested_brand or "Not confirmed"
         suggested_variant = shared_canonical["variant"] or ""
+        variant_status = "verified_catalog" if suggested_variant else "not_confirmed"
+        variant_display = suggested_variant or "Not confirmed"
         suggested_unit = shared_canonical["package_unit"] or shared_canonical["base_unit"] or suggested_unit
         suggested_size = shared_canonical["package_size"] or suggested_size
         canonical_product_id = shared_canonical["canonical_product_id"]
@@ -853,67 +896,77 @@ def analyze_product_scan(
         existing_product = fuzzy_own
         confidence_tier = "HIGH"
         confidence_score = round(fuzzy_own["score"] / 100.0, 2)
-        detection_method = "packaging_text_inventory_match"
+        detection_method = "ocr_inventory_match"
         suggested_name = fuzzy_own["product_name"]
         suggested_category = fuzzy_own["category"] or suggested_category
         suggested_brand = fuzzy_own["brand"] or ""
-        brand_status = "verified_catalog" if suggested_brand else "awaiting_confirmation"
+        brand_status = "verified_catalog" if suggested_brand else "not_confirmed"
+        brand_display = suggested_brand or "Not confirmed"
         suggested_variant = fuzzy_own["variant"] or ""
+        variant_status = "verified_catalog" if suggested_variant else "not_confirmed"
+        variant_display = suggested_variant or "Not confirmed"
         suggested_unit = fuzzy_own["unit"] or suggested_unit
         suggested_size = fuzzy_own["package_size"] or suggested_size
         canonical_product_id = fuzzy_own["canonical_product_id"]
     elif top_canon is not None and top_canon["score"] >= 86.0:
         confidence_tier = "HIGH"
         confidence_score = round(top_canon["score"] / 100.0, 2)
-        detection_method = "packaging_text_canonical_match"
+        detection_method = "ocr_canonical_match"
         suggested_name = top_canon["standard_name"]
         suggested_category = top_canon["category"] or suggested_category
         suggested_brand = top_canon["brand"] or ""
-        brand_status = "verified_catalog" if suggested_brand else "awaiting_confirmation"
+        brand_status = "verified_catalog" if suggested_brand else "not_confirmed"
+        brand_display = suggested_brand or "Not confirmed"
         suggested_variant = top_canon["variant"] or ""
+        variant_status = "verified_catalog" if suggested_variant else "not_confirmed"
+        variant_display = suggested_variant or "Not confirmed"
         suggested_unit = top_canon["package_unit"] or top_canon["base_unit"] or suggested_unit
         suggested_size = top_canon["package_size"] or suggested_size
         canonical_product_id = top_canon["canonical_product_id"]
-    elif (
+    elif not no_product_detected and (
         (top_canon is not None and top_canon["score"] >= 62.0)
         or (fuzzy_own is not None and fuzzy_own["score"] >= 76.0)
         or parsed.get("category_hint")
         or parsed.get("mrp") is not None
         or (parsed.get("package_size") is not None)
         or (top_detection is not None and float(top_detection.get("confidence", 0)) >= 0.45)
+        or (top_clf_conf >= 0.45 and top_clf_cat)
     ):
         confidence_tier = "MEDIUM"
         best_partial = max(
             float(top_canon["score"] / 100.0) if top_canon else 0.0,
             float(fuzzy_own["score"] / 100.0) if fuzzy_own else 0.0,
             float(top_detection.get("confidence", 0.0)) if top_detection else 0.0,
+            top_clf_conf if top_clf_conf >= 0.45 else 0.0,
             0.55 if parsed.get("category_hint") else 0.45,
         )
         confidence_score = round(min(0.84, best_partial), 2)
         if top_canon and top_canon["score"] >= 62.0:
             suggested_name = top_canon["standard_name"]
             suggested_category = top_canon["category"] or suggested_category
-            # Brand remains unconfirmed candidate unless verified
-            suggested_brand = top_canon["brand"] or ""
-            brand_status = "candidate_needs_confirmation" if suggested_brand else "awaiting_confirmation"
+            suggested_brand = ""
+            brand_status = "not_confirmed"
+            brand_display = f"Candidate: {top_canon['brand']} (Not confirmed)" if top_canon.get("brand") else "Not confirmed"
             canonical_product_id = top_canon["canonical_product_id"]
-            detection_method = "partial_catalog_text_match"
-        elif top_detection is not None and float(top_detection.get("confidence", 0)) >= 0.45:
-            suggested_category = top_detection.get("category") or suggested_category
-            suggested_name = f"{suggested_category.title()} Item"
-            brand_status = "awaiting_confirmation"
-            detection_method = "vision_category_clue"
+            detection_method = "partial_ocr_catalog_match"
+        elif top_detection is not None or top_clf_conf >= 0.45:
+            suggested_category = suggested_category or "general"
+            suggested_name = ""
+            brand_status = "not_confirmed"
+            brand_display = "Not confirmed"
+            detection_method = "visual_detection_and_classification"
         else:
             suggested_name = ""
-            brand_status = "awaiting_confirmation"
-            detection_method = "packaging_clue_partial"
+            brand_status = "not_confirmed"
+            brand_display = "Not confirmed"
+            detection_method = "packaging_ocr_partial"
     else:
         confidence_tier = "LOW"
-        confidence_score = round(float(top_detection.get("confidence", 0.0)) if top_detection else 0.0, 2)
-        brand_status = "awaiting_confirmation"
-        detection_method = "manual_input_required"
+        confidence_score = round(max(float(top_detection.get("confidence", 0.0)) if top_detection else 0.0, top_clf_conf if not is_blank_or_uniform else 0.0), 2)
+        brand_status = "not_confirmed"
+        brand_display = "Not confirmed"
+        detection_method = "no_product_detected" if no_product_detected else "manual_input_required"
 
-    # Build shopkeeper-friendly uncertainty copy
     tier_copy = {
         "HIGH": {
             "label": "High Certainty",
@@ -921,18 +974,25 @@ def analyze_product_scan(
             "guidance": (
                 "Matched cleanly in your catalog. Confirm stock count and price below."
                 if existing_product
-                else "Strong catalog match found. Please verify details before saving."
+                else "Strong catalog & packaging match found. Verify details before saving."
             ),
         },
         "MEDIUM": {
-            "label": "Review Needed",
+            "label": "Category Detected · Confirm Brand",
             "tone": "orange",
-            "guidance": "Found category or packaging clues, but please verify product name and brand before saving.",
+            "guidance": (
+                f"Detected {suggested_category.replace('_', ' ')} packaging. "
+                "Brand could not be confirmed automatically — please enter or confirm product name, brand, and prices."
+            ),
         },
         "LOW": {
-            "label": "Not Confidently Identified",
+            "label": "No Product Detected" if no_product_detected else "Not Confidently Identified",
             "tone": "red",
-            "guidance": "Could not match this item automatically. Please enter product name, brand (or Unbranded), price, and quantity.",
+            "guidance": (
+                "No packaged grocery product was detected in this photo. Retake in bright light or fill details manually."
+                if no_product_detected
+                else "Could not identify this item confidently. Please enter product name, brand (or Unbranded), price, and quantity."
+            ),
         },
     }[confidence_tier]
 
@@ -942,11 +1002,14 @@ def analyze_product_scan(
         category=suggested_category,
         confidence_tier=confidence_tier,
         existing_product=existing_product,
+        brand_confirmed=(brand_status == "verified_catalog"),
+        no_product_detected=no_product_detected,
         mrp=suggested_mrp,
         package_size=suggested_size,
         package_unit=suggested_unit,
     )
 
+    total_ms = round((_time.perf_counter() - t_start) * 1000.0, 2)
     return {
         "shop_id": shop_id,
         "confidence_tier": confidence_tier,
@@ -954,14 +1017,26 @@ def analyze_product_scan(
         "tier_display": tier_copy,
         "requires_confirmation": True,
         "detection_method": detection_method,
+        "no_product_detected": no_product_detected,
         "duplicate_found": existing_product is not None,
         "existing_product": existing_product,
         "image_info": image_meta,
         "vision": {
-            "status": vision_result.get("status", "not_configured"),
+            "status": vision_result.get("status", runtime_status["vision_runtime"]["status"]),
             "detections": detections,
             "multi_object_detected": len(detections) > 1,
+            "top5_predictions": classifier_result.get("top5_predictions") or [],
             "runtime_message": runtime_status["vision_runtime"]["message"],
+        },
+        "ocr": {
+            "status": ocr_result.get("status", "no_image"),
+            "lines": ocr_result.get("lines") or [],
+            "full_text": combined_text,
+        },
+        "barcode": {
+            "value": effective_barcode or None,
+            "status": "Detected" if effective_barcode else "Unavailable",
+            "decoded_from_image": barcode_decode_result.get("barcodes") or [],
         },
         "extracted": parsed,
         "suggested_product": {
@@ -970,7 +1045,10 @@ def analyze_product_scan(
             "category": suggested_category,
             "brand": suggested_brand,
             "brand_status": brand_status,
+            "brand_display": brand_display,
             "variant": suggested_variant,
+            "variant_status": variant_status,
+            "variant_display": variant_display,
             "unit": suggested_unit or "packet",
             "package_size": suggested_size,
             "package_unit": parsed.get("package_unit") or (existing_product["package_unit"] if existing_product else None),
@@ -987,6 +1065,13 @@ def analyze_product_scan(
         },
         "catalog_candidates": canon_candidates,
         "spoken_summary": spoken,
+        "pipeline_metrics": {
+            "detection_ms": vision_result.get("latency_ms", 0.0),
+            "classification_ms": classifier_result.get("latency_ms", 0.0),
+            "ocr_ms": ocr_result.get("latency_ms", 0.0),
+            "barcode_ms": barcode_decode_result.get("latency_ms", 0.0),
+            "total_ms": total_ms,
+        },
         "filename": filename,
     }
 

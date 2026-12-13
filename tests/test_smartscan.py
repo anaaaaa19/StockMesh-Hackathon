@@ -255,7 +255,7 @@ def test_smartscan_low_confidence_unbranded_registration_and_feedback(tmp_path, 
     data = low_res.json()
     assert data["confidence_tier"] == "LOW"
     assert data["suggested_product"]["brand"] == ""
-    assert data["suggested_product"]["brand_status"] == "awaiting_confirmation"
+    assert data["suggested_product"]["brand_status"] == "not_confirmed"
     # Honest low-resolution warning
     assert any("resolution" in w.lower() for w in data["image_info"]["warnings"])
 
@@ -319,7 +319,7 @@ def test_smartscan_pluggable_multi_object_detector_and_calibration(tmp_path, mon
     assert res["confidence_tier"] == "MEDIUM"
     # Even with 0.81 class score, brand must never be fabricated without catalog confirmation
     assert res["suggested_product"]["brand"] == ""
-    assert res["suggested_product"]["brand_status"] == "awaiting_confirmation"
+    assert res["suggested_product"]["brand_status"] == "not_confirmed"
 
 
 def test_smartscan_static_js_has_no_jargon_or_localstorage():

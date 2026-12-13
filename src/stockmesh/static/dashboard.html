@@ -5,10 +5,34 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>StockMesh — Smart Retail Management</title>
   <link rel="icon" href="data:," />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Baloo+2:wght@600;700&family=Nunito:wght@400;500;600;700;800&display=swap" />
   <link rel="stylesheet" href="/geo-assets/maplibre/maplibre-gl.css" />
-  <link rel="stylesheet" href="/geo-assets/kirana.css" />
+  <link rel="stylesheet" href="/geo-assets/kirana.css?v=20261213-25" />
 </head>
 <body>
+  <!-- Full-Screen Post-Login Intro Overlay (hidden until successful login) -->
+  <div id="intro-overlay" class="intro-overlay" hidden role="dialog" aria-label="StockMesh Opening Intro">
+    <video
+      id="intro-video"
+      class="intro-video"
+      src="/geo-assets/intro.mp4?v=20261213-20"
+      muted
+      playsinline
+      preload="auto"
+      disablepictureinpicture
+    ></video>
+    <div id="intro-fallback" class="intro-fallback" hidden>
+      <p id="intro-fallback-msg" class="intro-fallback-msg">Welcome to StockMesh</p>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;justify-content:center">
+        <button id="intro-play-btn" type="button" class="btn soft-green">Play Intro</button>
+        <button id="intro-continue-btn" type="button" class="btn intro-continue-btn">Continue to Dashboard &rarr;</button>
+      </div>
+    </div>
+    <button id="intro-skip-btn" type="button" class="intro-skip-btn" aria-label="Skip Intro">Skip Intro &rarr;</button>
+  </div>
+
   <!-- Dual Entry Screen: Existing Shop Login + Register a New Shop -->
   <main id="setup-screen" class="setup-shell">
     <div id="auth-landing" class="setup-stack">
@@ -19,7 +43,7 @@
             <polyline points="9 22 9 12 15 12 15 22"/>
           </svg>
         </div>
-        <div class="brand-title" style="font-size:24px;color:var(--green-dark)">StockMesh</div>
+        <img class="brand-wordmark brand-wordmark-hero" src="/geo-assets/stockmesh-wordmark.png?v=20261213-3" alt="StockMesh" />
         <h1 style="font-size:26px;letter-spacing:-0.02em">Welcome to StockMesh</h1>
         <p class="setup-sub" style="margin-bottom:4px">Smart inventory management for your shop</p>
       </div>
@@ -84,70 +108,57 @@
   <!-- Unified Authenticated Shopkeeper App Shell -->
   <div id="app-shell" class="app-shell" hidden>
     <aside id="sidebar" class="sidebar" aria-label="Primary navigation">
-      <div class="sidebar-top">
-        <div class="brand-row">
-          <div class="brand-icon" aria-hidden="true">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M3 9l9-6 9 6v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>
-              <polyline points="9 22 9 12 15 12 15 22"/>
-            </svg>
-          </div>
-          <div class="brand-text">
-            <div class="brand-title">StockMesh</div>
-            <div class="brand-sub">Retail Intelligence</div>
-          </div>
-        </div>
-        <button id="sidebar-collapse-btn" class="collapse-btn" type="button" title="Collapse sidebar" aria-label="Collapse sidebar">«</button>
+      <div class="sidebar-brand">
+        <img class="sidebar-brand-logo" src="/geo-assets/stockmesh-wordmark.png?v=20261213-3" alt="StockMesh" />
+      </div>
+      <div class="brand-icon brand-icon-collapsed" aria-hidden="true">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M3 9l9-6 9 6v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>
+          <polyline points="9 22 9 12 15 12 15 22"/>
+        </svg>
       </div>
 
       <nav class="nav-list" id="sidebar-nav">
-        <button class="nav-item active" data-view="home" type="button">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
-          <span>Overview</span>
+        <button class="nav-item nav-item-banner active" data-view="home" type="button" aria-label="Overview" title="Overview">
+          <img class="nav-banner-img nav-overview-banner" src="/geo-assets/overview-nav-banner.png?v=20261213-16" alt="Overview" />
         </button>
-        <button class="nav-item" data-view="inventory" type="button">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/></svg>
-          <span>My Inventory</span>
+        <button class="nav-item nav-item-banner" data-view="inventory" type="button" aria-label="My Inventory" title="My Inventory">
+          <img class="nav-banner-img nav-inventory-banner" src="/geo-assets/inventory-nav-banner.png?v=20261213-16" alt="My Inventory" />
         </button>
-        <button class="nav-item" data-view="smartscan" type="button">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/><circle cx="12" cy="12" r="3"/></svg>
-          <span>SmartScan</span>
+        <button class="nav-item nav-item-banner" data-view="smartscan" type="button" aria-label="SmartScan" title="SmartScan">
+          <img class="nav-banner-img nav-smartscan-banner" src="/geo-assets/smartscan-nav-banner.png?v=20261213-16" alt="SmartScan" />
         </button>
-        <button class="nav-item" data-view="predictions" type="button">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
-          <span>Demand &amp; Forecast</span>
+        <button class="nav-item nav-item-banner" data-view="predictions" type="button" aria-label="Demand &amp; Forecast" title="Demand &amp; Forecast">
+          <img class="nav-banner-img nav-demand-banner" src="/geo-assets/demand-nav-banner.png?v=20261213-16" alt="Demand &amp; Forecast" />
         </button>
-        <button class="nav-item" data-view="nearby" type="button">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"/><circle cx="12" cy="10" r="3"/></svg>
-          <span>Find Stock Nearby</span>
+        <button class="nav-item nav-item-banner" data-view="nearby" type="button" aria-label="Find Stock Nearby" title="Find Stock Nearby">
+          <img class="nav-banner-img nav-nearby-banner" src="/geo-assets/nearby-nav-banner.png?v=20261213-16" alt="Find Stock Nearby" />
         </button>
-        <button class="nav-item" data-view="orders" type="button">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
-          <span>Orders &amp; Transfers</span>
+        <button class="nav-item nav-item-banner" data-view="orders" type="button" aria-label="Orders &amp; Transfers" title="Orders &amp; Transfers">
+          <img class="nav-banner-img nav-orders-banner" src="/geo-assets/orders-nav-banner.png?v=20261213-16" alt="Orders &amp; Transfers" />
         </button>
-        <button class="nav-item" data-view="buy" type="button">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="9" cy="21" r="1"/><circle cx="20" cy="21" r="1"/><path d="M1 1h4l2.68 13.39a2 2 0 0 0 2 1.61h9.72a2 2 0 0 0 2-1.61L23 6H6"/></svg>
-          <span>Buy Stock</span>
+        <button class="nav-item nav-item-banner" data-view="buy" type="button" aria-label="Buy Stock" title="Buy Stock">
+          <img class="nav-banner-img nav-buy-banner" src="/geo-assets/buy-nav-banner.png?v=20261213-16" alt="Buy Stock" />
         </button>
-        <button class="nav-item" data-view="transport" type="button">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="1" y="3" width="15" height="13"/><polygon points="16 8 20 8 23 11 23 16 16 16 16 8"/><circle cx="5.5" cy="18.5" r="2.5"/><circle cx="18.5" cy="18.5" r="2.5"/></svg>
-          <span>Logistics &amp; Routes</span>
+        <button class="nav-item nav-item-banner" data-view="transport" type="button" aria-label="Logistics &amp; Routes" title="Logistics &amp; Routes">
+          <img class="nav-banner-img nav-routes-banner" src="/geo-assets/routes-nav-banner.png?v=20261213-16" alt="Logistics &amp; Routes" />
         </button>
-        <button class="nav-item" data-view="finances" type="button">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="6" width="20" height="12" rx="2"/><circle cx="12" cy="12" r="2"/></svg>
-          <span>Sales &amp; Money</span>
+        <button class="nav-item nav-item-banner" data-view="finances" type="button" aria-label="Sales &amp; Money" title="Sales &amp; Money">
+          <img class="nav-banner-img nav-sales-banner" src="/geo-assets/sales-nav-banner.png?v=20261213-16" alt="Sales &amp; Money" />
         </button>
-        <button class="nav-item" data-view="insights" type="button">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>
-          <span>Analytics</span>
+        <button class="nav-item nav-item-banner" data-view="insights" type="button" aria-label="Analytics" title="Analytics">
+          <img class="nav-banner-img nav-analytics-banner" src="/geo-assets/analytics-nav-banner.png?v=20261213-16" alt="Analytics" />
         </button>
       </nav>
 
       <div class="sidebar-footer">
-        <button class="nav-item" data-view="settings" type="button">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l-.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
-          <span>Settings &amp; Shop Profile</span>
-        </button>
+        <div class="sidebar-footer-row">
+          <button class="nav-item" data-view="settings" type="button">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l-.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+            <span>Settings &amp; Shop Profile</span>
+          </button>
+          <button id="sidebar-collapse-btn" class="collapse-btn" type="button" title="Collapse sidebar" aria-label="Collapse sidebar">«</button>
+        </div>
       </div>
     </aside>
 
@@ -157,10 +168,7 @@
           <button id="menu-toggle" class="btn secondary menu-btn" type="button" aria-label="Open menu">Menu</button>
           <div class="shop-pill">
             <div style="min-width: 0;">
-              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-                <span id="topbar-shop-name" class="shop-pill-name">Loading shop...</span>
-                <span id="topbar-mode-badge" class="mode-badge demo" hidden>DEMO MODE</span>
-              </div>
+              <span id="topbar-shop-name" class="shop-pill-name">Loading shop...</span>
               <div id="topbar-shop-meta" class="shop-pill-meta">Shop ID: --</div>
             </div>
           </div>
@@ -200,6 +208,6 @@
 
   <script src="/geo-assets/chartjs/chart.umd.min.js"></script>
   <script src="/geo-assets/maplibre/maplibre-gl.js"></script>
-  <script type="module" src="/geo-assets/kirana.js"></script>
+  <script type="module" src="/geo-assets/kirana.js?v=20261213-25"></script>
 </body>
 </html>
